@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "electron": {
+      "commit": "ffa1f904012f48f5bdf34ebb692daa09c778d47f",
+      "computedHash": "a40c9860b2e1a26b7004937f7f891066b38f1c35455434ba198fdec5b3f514a2",
+      "skillPath": "skills/electron/SKILL.md",
+      "source": "hairyf/skills",
+      "sourceType": "github"
+    },
+    "electron-forge": {
+      "commit": "ffa1f904012f48f5bdf34ebb692daa09c778d47f",
+      "computedHash": "5369924ff50b299174d6b0dea3e8e722e2f2ac5635405e4bd2e14fea3b66fc3a",
+      "skillPath": "skills/electron-forge/SKILL.md",
+      "source": "hairyf/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
