@@ -1,58 +1,161 @@
-import { app, BrowserWindow } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  ipcMain,
+  Menu,
+  nativeTheme,
+  session,
+  shell,
+} from 'electron';
 import path from 'node:path';
 import started from 'electron-squirrel-startup';
+import { isAllowedOrigin, isSafeExternalUrl } from './security';
 
-// Handle creating/removing shortcuts on Windows when installing/uninstalling.
 if (started) {
+  // Handle creating/removing shortcuts on Windows when installing/uninstalling.
   app.quit();
+} else {
+  app.enableSandbox();
+  runDesktopApp();
 }
 
-const createWindow = () => {
-  // Create the browser window.
-  const mainWindow = new BrowserWindow({
-    width: 800,
-    height: 600,
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'),
-    },
-  });
+function runDesktopApp() {
+  const appUrl = new URL(
+    (!app.isPackaged && process.env.NOTESPLOY_APP_URL) ||
+      'https://app.notesploy.com',
+  );
+  if (!isAllowedOrigin(appUrl.href, appUrl.origin)) {
+    throw new Error('NOTESPLOY_APP_URL must use HTTP or HTTPS.');
+  }
 
-  // and load the index.html of the app.
-  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
-    mainWindow.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL);
-  } else {
-    mainWindow.loadFile(
-      path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`),
+  const allowedPermissions = new Set([
+    'clipboard-sanitized-write',
+    'notifications',
+    'fullscreen',
+  ]);
+
+  function isAllowedPermission(permission: string, requestingUrl: string) {
+    return (
+      allowedPermissions.has(permission) &&
+      isAllowedOrigin(requestingUrl, appUrl.origin)
     );
   }
 
-  // Open the DevTools.
-  mainWindow.webContents.openDevTools();
-};
+  function openExternal(url: string) {
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(new URL(url).href).catch((error: Error) => {
+        console.error('Failed to open external URL:', error.message);
+      });
+    }
+  }
 
-// This method will be called when Electron has finished
-// initialization and is ready to create browser windows.
-// Some APIs can only be used after this event occurs.
-app.whenReady().then(() => {
-  createWindow();
+  app.on('web-contents-created', (_event, contents) => {
+    contents.on('will-attach-webview', (event) => event.preventDefault());
 
-  // On OS X it's common to re-create a window in the app when the
-  // dock icon is clicked and there are no other windows open.
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+    const guardNavigation = (event: {
+      url: string;
+      preventDefault(): void;
+    }) => {
+      if (!isAllowedOrigin(event.url, appUrl.origin)) {
+        event.preventDefault();
+        openExternal(event.url);
+      }
+    };
+
+    contents.on('will-navigate', guardNavigation);
+    contents.on('will-redirect', guardNavigation);
+    contents.setWindowOpenHandler(({ url }) => {
+      openExternal(url);
+      return { action: 'deny' };
+    });
+  });
+
+  // The page draws under a hidden title bar; Windows/Linux keep native caption buttons as an overlay.
+  const isMac = process.platform === 'darwin';
+  const titleBarHeight = 40;
+  const overlayFor = (dark: boolean) => ({
+    color: '#00000000',
+    symbolColor: dark ? '#f4f4f5' : '#18181b',
+    height: titleBarHeight,
+  });
+
+  // The preload reports the page's theme so the caption buttons stay legible.
+  ipcMain.on('notesploy:theme', (event, theme: unknown) => {
+    if (isMac || (theme !== 'dark' && theme !== 'light')) return;
+    if (!isAllowedOrigin(event.senderFrame?.url ?? '', appUrl.origin)) return;
+    BrowserWindow.fromWebContents(event.sender)?.setTitleBarOverlay(
+      overlayFor(theme === 'dark'),
+    );
+  });
+
+  function createWindow() {
+    const mainWindow = new BrowserWindow({
+      title: 'Notesploy',
+      width: 1280,
+      height: 800,
+      minWidth: 900,
+      minHeight: 600,
+      show: false,
+      titleBarStyle: 'hidden',
+      titleBarOverlay: isMac
+        ? true
+        : overlayFor(nativeTheme.shouldUseDarkColors),
+      ...(isMac ? { trafficLightPosition: { x: 14, y: 13 } } : {}),
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.cjs'),
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+        nodeIntegrationInSubFrames: false,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        webviewTag: false,
+        devTools: !app.isPackaged,
+      },
+    });
+
+    mainWindow.on('page-title-updated', (event) => event.preventDefault());
+    mainWindow.once('ready-to-show', () => mainWindow.show());
+
+    if (!app.isPackaged) {
+      mainWindow.webContents.once('did-navigate', (_event, url, status) => {
+        console.info(
+          `Notesploy navigation: HTTP ${status} ${new URL(url).origin}`,
+        );
+      });
+    }
+
+    void mainWindow.loadURL(appUrl.href).catch((error: Error) => {
+      console.error('Failed to load Notesploy:', error.message);
+    });
+  }
+
+  void app.whenReady().then(() => {
+    Menu.setApplicationMenu(null);
+    session.defaultSession.setPermissionRequestHandler(
+      (_contents, permission, callback, details) => {
+        callback(isAllowedPermission(permission, details.requestingUrl));
+      },
+    );
+    session.defaultSession.setPermissionCheckHandler(
+      (_contents, permission, requestingOrigin) =>
+        isAllowedPermission(permission, requestingOrigin),
+    );
+
+    createWindow();
+
+    // On OS X it's common to re-create a window when the dock icon is clicked.
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+
+  // On macOS an app stays active after its last window closes.
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
     }
   });
-});
-
-// Quit when all windows are closed, except on macOS. There, it's common
-// for applications and their menu bar to stay active until the user quits
-// explicitly with Cmd + Q.
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
-
-// In this file you can include the rest of your app's specific main process
-// code. You can also put them in separate files and import them here.
+}

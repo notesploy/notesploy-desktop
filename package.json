@@ -1,9 +1,9 @@
 {
   "name": "notesploy-desktop",
-  "productName": "notesploy-desktop",
+  "productName": "Notesploy",
   "version": "1.0.0",
   "private": true,
-  "description": "My Electron application description",
+  "description": "Notesploy desktop app",
   "keywords": [],
   "license": "MIT",
   "author": {
@@ -18,7 +18,8 @@
     "release": "electron-forge release",
     "lint": "oxlint && oxfmt --check",
     "lint:fix": "oxlint --fix && oxfmt --write",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
   "devDependencies": {
     "@electron-forge/cli": "^8.0.1",
@@ -35,7 +36,8 @@
     "oxfmt": "^0.41.0",
     "oxlint": "^1.96.0",
     "typescript": "^6.0.3",
-    "vite": "^8.4.1"
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
   },
   "dependencies": {
     "electron-squirrel-startup": "^1.0.1"
