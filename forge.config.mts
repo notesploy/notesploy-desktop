@@ -15,8 +15,8 @@ const config: ForgeConfig = {
   makers: [
     new MakerSquirrel({}),
     new MakerZIP({}, ['darwin']),
-    new MakerRpm({}),
-    new MakerDeb({}),
+    new MakerRpm({ options: { bin: 'Notesploy' } }),
+    new MakerDeb({ options: { bin: 'Notesploy' } }),
   ],
   plugins: [
     new VitePlugin({
