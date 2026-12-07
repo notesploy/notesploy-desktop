@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ForgeConfig } from '@electron-forge/shared-types';
 import { MakerSquirrel } from '@electron-forge/maker-squirrel';
 import { MakerZIP } from '@electron-forge/maker-zip';
@@ -7,16 +9,24 @@ import { VitePlugin } from '@electron-forge/plugin-vite';
 import { FusesPlugin } from '@electron-forge/plugin-fuses';
 import { FuseV1Options, FuseVersion } from '@electron/fuses';
 
+const iconsDirectory = fileURLToPath(
+  new URL('./assets/icons', import.meta.url),
+);
+const appIcon = path.join(iconsDirectory, 'notesploy');
+const linuxOptions = { bin: 'Notesploy', icon: `${appIcon}.png` };
+
 const config: ForgeConfig = {
   packagerConfig: {
     asar: true,
+    icon: appIcon,
+    extraResource: iconsDirectory,
   },
   rebuildConfig: {},
   makers: [
-    new MakerSquirrel({}),
+    new MakerSquirrel({ setupIcon: `${appIcon}.ico` }),
     new MakerZIP({}, ['darwin']),
-    new MakerRpm({ options: { bin: 'Notesploy' } }),
-    new MakerDeb({ options: { bin: 'Notesploy' } }),
+    new MakerRpm({ options: linuxOptions }),
+    new MakerDeb({ options: linuxOptions }),
   ],
   plugins: [
     new VitePlugin({

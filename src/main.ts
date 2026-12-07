@@ -72,6 +72,18 @@ function runDesktopApp() {
 
   // The page draws under a hidden title bar; Windows/Linux keep native caption buttons as an overlay.
   const isMac = process.platform === 'darwin';
+  const iconsDirectory = app.isPackaged
+    ? path.join(process.resourcesPath, 'icons')
+    : path.join(app.getAppPath(), 'assets', 'icons');
+  const iconExtension = process.platform === 'win32' ? 'ico' : 'png';
+
+  function getAppIcon() {
+    const iconName = nativeTheme.shouldUseDarkColors
+      ? 'notesploy-dark'
+      : 'notesploy';
+    return path.join(iconsDirectory, `${iconName}.${iconExtension}`);
+  }
+
   const titleBarHeight = 40;
   const overlayFor = (dark: boolean) => ({
     color: '#00000000',
@@ -100,7 +112,9 @@ function runDesktopApp() {
       titleBarOverlay: isMac
         ? true
         : overlayFor(nativeTheme.shouldUseDarkColors),
-      ...(isMac ? { trafficLightPosition: { x: 14, y: 13 } } : {}),
+      ...(isMac
+        ? { trafficLightPosition: { x: 14, y: 13 } }
+        : { icon: getAppIcon() }),
       webPreferences: {
         preload: path.join(__dirname, 'preload.cjs'),
         contextIsolation: true,
@@ -132,6 +146,18 @@ function runDesktopApp() {
 
   void app.whenReady().then(() => {
     Menu.setApplicationMenu(null);
+    app.dock?.setIcon(getAppIcon());
+    nativeTheme.on('updated', () => {
+      const icon = getAppIcon();
+      if (app.dock) {
+        app.dock.setIcon(icon);
+      } else {
+        for (const window of BrowserWindow.getAllWindows()) {
+          window.setIcon(icon);
+        }
+      }
+    });
+
     session.defaultSession.setPermissionRequestHandler(
       (_contents, permission, callback, details) => {
         callback(isAllowedPermission(permission, details.requestingUrl));
