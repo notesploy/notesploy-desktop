@@ -1,0 +1,436 @@
+import { isIP } from 'node:net';
+
+// Pure, Electron-free logic for the `notesploy:fetch-source` IPC call. The Electron
+// session and DNS lookup are injected through SourceFetchDeps, so this module is unit-tested
+// without starting Electron (see fetch-source.test.ts).
+
+// Copied verbatim from notesploy-api/src/retrieval/client-fetch.ts. Keep the lists in sync.
+export const SOURCE_ALLOWED_HOSTS = [
+  'v2ex.com',
+  'bilibili.com',
+  'xiaoyuzhoufm.com',
+  'w3.org',
+] as const;
+
+export const SOURCE_FETCH_TIMEOUT_MS = 15_000;
+export const SOURCE_MAX_REDIRECTS = 5;
+export const SOURCE_MAX_HTML_CHARACTERS = 2_000_000;
+export const SOURCE_MAX_PDF_BYTES = 50 * 1024 * 1024;
+export const SOURCE_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+
+const BLOCKED_STATUSES = new Set([401, 403, 412, 451]);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+export type SourceKind = 'page' | 'pdf';
+
+export type SourceFetchError =
+  | 'NOT_ALLOWED'
+  | 'BLOCKED'
+  | 'HTTP_ERROR'
+  | 'TOO_LARGE'
+  | 'TIMEOUT'
+  | 'NETWORK';
+
+export type SourceFetchResult =
+  | { ok: true; kind: 'page'; finalUrl: string; html: string }
+  | {
+      ok: true;
+      kind: 'pdf';
+      finalUrl: string;
+      bytes: ArrayBuffer;
+      filename: string;
+    }
+  | { ok: false; error: SourceFetchError; status?: number };
+
+export interface LookupAddress {
+  address: string;
+  family: number;
+}
+
+export interface SourceFetchRequestInit {
+  redirect: 'manual';
+  credentials: 'omit';
+  signal: AbortSignal;
+}
+
+export interface SourceFetchDeps {
+  fetch(url: string, init: SourceFetchRequestInit): Promise<Response>;
+  lookup(hostname: string): Promise<LookupAddress[]>;
+  timeoutMs?: number;
+  maxHtmlCharacters?: number;
+  maxPdfBytes?: number;
+}
+
+/** Returns the parsed URL when it is https and its host is on the allowlist (or a subdomain of one). */
+export function parseAllowedSourceUrl(input: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(input);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:') return null;
+  if (url.username !== '' || url.password !== '') return null;
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  const allowed = SOURCE_ALLOWED_HOSTS.some(
+    (domain) => host === domain || host.endsWith(`.${domain}`),
+  );
+  return allowed ? url : null;
+}
+
+/** True for any address that must never be fetched: private, loopback, link-local, unique-local, CGNAT, unspecified, multicast, or not an IP at all (fail closed). */
+export function isPrivateAddress(address: string): boolean {
+  const version = isIP(address);
+  if (version === 4) return isPrivateIPv4(address);
+  if (version === 6) return isPrivateIPv6(address);
+  return true;
+}
+
+function parseIPv4(address: string): number[] | null {
+  const parts = address.split('.');
+  if (parts.length !== 4) return null;
+  const numbers = parts.map((part) => Number(part));
+  return numbers.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)
+    ? numbers
+    : null;
+}
+
+function isPrivateIPv4(address: string): boolean {
+  const octets = parseIPv4(address);
+  if (!octets) return true;
+  const [a, b, c] = octets;
+  return (
+    a === 0 || // 0.0.0.0/8 unspecified and "this network"
+    a === 10 || // 10.0.0.0/8 private
+    a === 127 || // 127.0.0.0/8 loopback
+    (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 CGNAT
+    (a === 169 && b === 254) || // 169.254.0.0/16 link-local
+    (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 private
+    (a === 192 && b === 0 && c === 0) || // 192.0.0.0/24 IETF protocol assignments
+    (a === 192 && b === 168) || // 192.168.0.0/16 private
+    (a === 198 && (b === 18 || b === 19)) || // 198.18.0.0/15 benchmarking
+    a >= 224 // multicast, reserved, broadcast
+  );
+}
+
+/** Expands an IPv6 literal (with optional zone id and embedded IPv4 tail) into eight 16-bit groups. */
+function parseIPv6(address: string): number[] | null {
+  let text = address.split('%')[0];
+  if (text.includes('.')) {
+    const lastColon = text.lastIndexOf(':');
+    const v4 = parseIPv4(text.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = (v4[0] << 8) | v4[1];
+    const lo = (v4[2] << 8) | v4[3];
+    text = `${text.slice(0, lastColon + 1)}${hi.toString(16)}:${lo.toString(16)}`;
+  }
+
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const parseGroups = (part: string): number[] =>
+    part === ''
+      ? []
+      : part
+          .split(':')
+          .map((group) =>
+            /^[0-9a-fA-F]{1,4}$/.test(group) ? parseInt(group, 16) : Number.NaN,
+          );
+
+  const head = parseGroups(halves[0]);
+  const tail = halves.length === 2 ? parseGroups(halves[1]) : [];
+  if ([...head, ...tail].some((group) => Number.isNaN(group))) return null;
+
+  if (halves.length === 1) {
+    return head.length === 8 ? head : null;
+  }
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return null;
+  return [...head, ...Array.from({ length: missing }, () => 0), ...tail];
+}
+
+function ipv4FromGroups(high: number, low: number): string {
+  return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+}
+
+function isPrivateIPv6(address: string): boolean {
+  const g = parseIPv6(address);
+  if (!g) return true;
+
+  // ::/96 covers unspecified (::), loopback (::1) and the deprecated IPv4-compatible form.
+  if (g.slice(0, 6).every((group) => group === 0)) return true;
+  // ::ffff:0:0/96 IPv4-mapped, e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1.
+  if (g.slice(0, 5).every((group) => group === 0) && g[5] === 0xffff) {
+    return isPrivateIPv4(ipv4FromGroups(g[6], g[7]));
+  }
+  // 64:ff9b::/96 NAT64 embeds an IPv4 address in the low 32 bits.
+  if (
+    g[0] === 0x64 &&
+    g[1] === 0xff9b &&
+    g.slice(2, 6).every((group) => group === 0)
+  ) {
+    return isPrivateIPv4(ipv4FromGroups(g[6], g[7]));
+  }
+  // 2002::/16 6to4 embeds an IPv4 address in bits 16-47.
+  if (g[0] === 0x2002) {
+    return isPrivateIPv4(ipv4FromGroups(g[1], g[2]));
+  }
+  // fe80::/10 link-local.
+  if ((g[0] & 0xffc0) === 0xfe80) return true;
+  // fc00::/7 unique-local.
+  if ((g[0] & 0xfe00) === 0xfc00) return true;
+  // ff00::/8 multicast.
+  if ((g[0] & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+export function filenameFromUrl(finalUrl: string): string {
+  const segments = new URL(finalUrl).pathname.split('/').filter(Boolean);
+  const last = segments[segments.length - 1] ?? '';
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(last);
+  } catch {
+    decoded = last;
+  }
+  const safe = [...decoded]
+    .map((char) => (char === '\\' || char.charCodeAt(0) < 0x20 ? '_' : char))
+    .join('')
+    .trim();
+  return safe || 'document.pdf';
+}
+
+type HopResult =
+  | { ok: true; url: URL }
+  | { ok: false; error: 'NOT_ALLOWED' | 'NETWORK' };
+
+/** Allowlist plus DNS check for one URL. Run on the first request and on every redirect hop. */
+export async function checkSourceHop(
+  input: string,
+  lookup: SourceFetchDeps['lookup'],
+): Promise<HopResult> {
+  const url = parseAllowedSourceUrl(input);
+  if (!url) return { ok: false, error: 'NOT_ALLOWED' };
+
+  let addresses: LookupAddress[];
+  try {
+    addresses = await lookup(url.hostname);
+  } catch {
+    return { ok: false, error: 'NETWORK' };
+  }
+  if (addresses.length === 0) return { ok: false, error: 'NETWORK' };
+  if (addresses.some((entry) => isPrivateAddress(entry.address))) {
+    return { ok: false, error: 'NOT_ALLOWED' };
+  }
+  return { ok: true, url };
+}
+
+class SourceTimeoutError extends Error {}
+
+/** Rejects with a timeout error as soon as the signal aborts, even if the wrapped promise never settles. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new SourceTimeoutError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new SourceTimeoutError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function discardBody(response: Response): void {
+  void response.body?.cancel().catch(() => undefined);
+}
+
+function charsetDecoder(contentType: string | null): TextDecoder {
+  const charset = /charset=["']?([^;"'\s]+)/i.exec(contentType ?? '')?.[1];
+  try {
+    return new TextDecoder(charset ?? 'utf-8');
+  } catch {
+    return new TextDecoder('utf-8');
+  }
+}
+
+async function readText(
+  response: Response,
+  signal: AbortSignal,
+  maxCharacters: number,
+): Promise<string | 'TOO_LARGE'> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const decoder = charsetDecoder(response.headers.get('content-type'));
+  let text = '';
+  for (;;) {
+    const chunk = await untilAborted(reader.read(), signal);
+    if (chunk.done) break;
+    text += decoder.decode(chunk.value, { stream: true });
+    if (text.length > maxCharacters) {
+      void reader.cancel().catch(() => undefined);
+      return 'TOO_LARGE';
+    }
+  }
+  text += decoder.decode();
+  return text.length > maxCharacters ? 'TOO_LARGE' : text;
+}
+
+async function readBytes(
+  response: Response,
+  signal: AbortSignal,
+  maxBytes: number,
+): Promise<Uint8Array | 'TOO_LARGE'> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    discardBody(response);
+    return 'TOO_LARGE';
+  }
+  if (!response.body) return new Uint8Array(0);
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const chunk = await untilAborted(reader.read(), signal);
+    if (chunk.done) break;
+    total += chunk.value.byteLength;
+    if (total > maxBytes) {
+      void reader.cancel().catch(() => undefined);
+      return 'TOO_LARGE';
+    }
+    chunks.push(chunk.value);
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+function looksLikePdf(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x25 && // %
+    bytes[1] === 0x50 && // P
+    bytes[2] === 0x44 && // D
+    bytes[3] === 0x46 // F
+  );
+}
+
+/**
+ * Fetches a public page or PDF on behalf of the Notesploy web app. The request runs
+ * without cookies, every redirect hop is re-checked (allowlist and DNS), and the whole
+ * call is bounded by one timeout.
+ */
+export async function fetchPublicSource(
+  url: string,
+  kind: SourceKind,
+  deps: SourceFetchDeps,
+): Promise<SourceFetchResult> {
+  const controller = new AbortController();
+  const timeoutMs = deps.timeoutMs ?? SOURCE_FETCH_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchWithHops(url, kind, deps, controller.signal);
+  } catch (error) {
+    if (error instanceof SourceTimeoutError || controller.signal.aborted) {
+      return { ok: false, error: 'TIMEOUT' };
+    }
+    return { ok: false, error: 'NETWORK' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchWithHops(
+  startUrl: string,
+  kind: SourceKind,
+  deps: SourceFetchDeps,
+  signal: AbortSignal,
+): Promise<SourceFetchResult> {
+  let current = startUrl;
+  let redirectsFollowed = 0;
+
+  for (;;) {
+    const hop = await untilAborted(
+      checkSourceHop(current, deps.lookup),
+      signal,
+    );
+    if (!hop.ok) return { ok: false, error: hop.error };
+
+    const finalUrl = hop.url.href;
+    const response = await untilAborted(
+      deps.fetch(finalUrl, {
+        redirect: 'manual',
+        credentials: 'omit',
+        signal,
+      }),
+      signal,
+    );
+
+    if (REDIRECT_STATUSES.has(response.status)) {
+      const location = response.headers.get('location');
+      discardBody(response);
+      if (!location || redirectsFollowed >= SOURCE_MAX_REDIRECTS) {
+        return { ok: false, error: 'HTTP_ERROR', status: response.status };
+      }
+      let next: string;
+      try {
+        next = new URL(location, finalUrl).href;
+      } catch {
+        return { ok: false, error: 'HTTP_ERROR', status: response.status };
+      }
+      redirectsFollowed += 1;
+      current = next;
+      continue;
+    }
+
+    if (BLOCKED_STATUSES.has(response.status)) {
+      discardBody(response);
+      return { ok: false, error: 'BLOCKED', status: response.status };
+    }
+    if (!response.ok) {
+      discardBody(response);
+      return { ok: false, error: 'HTTP_ERROR', status: response.status };
+    }
+
+    if (kind === 'page') {
+      const html = await readText(
+        response,
+        signal,
+        deps.maxHtmlCharacters ?? SOURCE_MAX_HTML_CHARACTERS,
+      );
+      if (html === 'TOO_LARGE') return { ok: false, error: 'TOO_LARGE' };
+      return { ok: true, kind: 'page', finalUrl, html };
+    }
+
+    const bytes = await readBytes(
+      response,
+      signal,
+      deps.maxPdfBytes ?? SOURCE_MAX_PDF_BYTES,
+    );
+    if (bytes === 'TOO_LARGE') return { ok: false, error: 'TOO_LARGE' };
+    const isPdfType = (response.headers.get('content-type') ?? '')
+      .toLowerCase()
+      .includes('pdf');
+    if (!isPdfType && !looksLikePdf(bytes)) {
+      return { ok: false, error: 'HTTP_ERROR', status: response.status };
+    }
+    return {
+      ok: true,
+      kind: 'pdf',
+      finalUrl,
+      bytes: bytes.buffer as ArrayBuffer,
+      filename: filenameFromUrl(finalUrl),
+    };
+  }
+}

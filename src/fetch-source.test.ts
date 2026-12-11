@@ -1,0 +1,405 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  fetchPublicSource,
+  filenameFromUrl,
+  isPrivateAddress,
+  parseAllowedSourceUrl,
+  type SourceFetchDeps,
+  type SourceFetchRequestInit,
+} from './fetch-source';
+
+const PUBLIC_IP = '93.184.216.34';
+
+function lookupMap(map: Record<string, string[]>) {
+  return async (hostname: string) => {
+    const addresses = map[hostname];
+    if (!addresses) throw new Error(`ENOTFOUND ${hostname}`);
+    return addresses.map((address) => ({
+      address,
+      family: address.includes(':') ? 6 : 4,
+    }));
+  };
+}
+
+function htmlResponse(body: string, init: ResponseInit = {}): Response {
+  return new Response(body, {
+    status: 200,
+    headers: { 'content-type': 'text/html; charset=utf-8' },
+    ...init,
+  });
+}
+
+function redirect(location: string, status = 302): Response {
+  return new Response(null, { status, headers: { location } });
+}
+
+function makeDeps(
+  fetch: (url: string, init: SourceFetchRequestInit) => Promise<Response>,
+  overrides: Partial<SourceFetchDeps> = {},
+): SourceFetchDeps {
+  return {
+    fetch,
+    lookup: lookupMap({
+      'v2ex.com': [PUBLIC_IP],
+      'www.v2ex.com': [PUBLIC_IP],
+      'api.bilibili.com': [PUBLIC_IP],
+      'w3.org': [PUBLIC_IP],
+      'www.w3.org': [PUBLIC_IP],
+      'localhost.v2ex.com': ['127.0.0.1'],
+      'mixed.v2ex.com': [PUBLIC_IP, '10.0.0.5'],
+      'internal.v2ex.com': ['10.0.0.5'],
+    }),
+    ...overrides,
+  };
+}
+
+describe('parseAllowedSourceUrl', () => {
+  it.each([
+    'https://v2ex.com/t/1037849',
+    'https://www.v2ex.com/api/topics/show.json',
+    'https://m.bilibili.com/video/BV1f4411M7QC',
+    'https://api.bilibili.com/x/web-interface/view',
+    'https://xiaoyuzhoufm.com/episode/67fe956d1f1db84a567d1b30',
+    'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf',
+    'https://V2EX.com/t/1',
+  ])('accepts %s', (url) => {
+    expect(parseAllowedSourceUrl(url)).not.toBeNull();
+  });
+
+  it.each([
+    'http://v2ex.com/t/1',
+    'https://evilv2ex.com/t/1',
+    'https://v2ex.com.evil.com/t/1',
+    'https://notbilibili.com/',
+    'https://example.com/',
+    'https://user:pass@v2ex.com/',
+    'https://w3.org.attacker.net/',
+    'file:///C:/secret.txt',
+    'javascript:alert(1)',
+    'not a url',
+  ])('rejects %s', (url) => {
+    expect(parseAllowedSourceUrl(url)).toBeNull();
+  });
+});
+
+describe('isPrivateAddress', () => {
+  it.each([
+    '0.0.0.0',
+    '10.1.2.3',
+    '127.0.0.1',
+    '169.254.10.20',
+    '172.16.0.1',
+    '172.31.255.255',
+    '192.168.1.1',
+    '100.64.0.1',
+    '100.127.255.255',
+    '198.18.0.1',
+    '224.0.0.1',
+    '255.255.255.255',
+  ])('treats IPv4 %s as private', (address) => {
+    expect(isPrivateAddress(address)).toBe(true);
+  });
+
+  it.each(['8.8.8.8', '1.1.1.1', '93.184.216.34', '172.32.0.1', '100.128.0.1'])(
+    'treats IPv4 %s as public',
+    (address) => {
+      expect(isPrivateAddress(address)).toBe(false);
+    },
+  );
+
+  it.each([
+    '::',
+    '::1',
+    'fe80::1',
+    'febf::1',
+    'fc00::1',
+    'fd12:3456:789a::1',
+    'ff02::1',
+    '::ffff:127.0.0.1',
+    '::ffff:7f00:1',
+    '::ffff:10.0.0.1',
+    '::ffff:192.168.0.1',
+    '::127.0.0.1',
+    '64:ff9b::7f00:1',
+    '2002:7f00:0001::',
+  ])('treats IPv6 %s as private', (address) => {
+    expect(isPrivateAddress(address)).toBe(true);
+  });
+
+  it.each(['2606:4700:4700::1111', '2001:4860:4860::8888', '::ffff:8.8.8.8'])(
+    'treats IPv6 %s as public',
+    (address) => {
+      expect(isPrivateAddress(address)).toBe(false);
+    },
+  );
+
+  it('fails closed for anything that is not an IP literal', () => {
+    expect(isPrivateAddress('not-an-ip')).toBe(true);
+    expect(isPrivateAddress('')).toBe(true);
+  });
+});
+
+describe('filenameFromUrl', () => {
+  it('decodes the last path segment', () => {
+    expect(
+      filenameFromUrl('https://www.w3.org/files/My%20Document%20v2.pdf'),
+    ).toBe('My Document v2.pdf');
+  });
+
+  it('falls back to document.pdf when the path has no segment', () => {
+    expect(filenameFromUrl('https://w3.org/')).toBe('document.pdf');
+  });
+
+  it('keeps malformed percent-encoding as-is', () => {
+    expect(filenameFromUrl('https://w3.org/a/%E0%A4%A.pdf')).toBe(
+      '%E0%A4%A.pdf',
+    );
+  });
+});
+
+describe('fetchPublicSource', () => {
+  it('returns page HTML and the final URL', async () => {
+    const fetch = vi.fn<
+      (url: string, init: SourceFetchRequestInit) => Promise<Response>
+    >(async () => htmlResponse('<html>hi</html>'));
+    const result = await fetchPublicSource(
+      'https://v2ex.com/t/1',
+      'page',
+      makeDeps(fetch),
+    );
+    expect(result).toEqual({
+      ok: true,
+      kind: 'page',
+      finalUrl: 'https://v2ex.com/t/1',
+      html: '<html>hi</html>',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][1]).toMatchObject({
+      redirect: 'manual',
+      credentials: 'omit',
+    });
+  });
+
+  it('rejects a URL that is not allowlisted without fetching', async () => {
+    const fetch = vi.fn(async () => htmlResponse('x'));
+    const result = await fetchPublicSource(
+      'https://example.com/',
+      'page',
+      makeDeps(fetch),
+    );
+    expect(result).toEqual({ ok: false, error: 'NOT_ALLOWED' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects a host that resolves to a loopback or private address', async () => {
+    const fetch = vi.fn(async () => htmlResponse('x'));
+    const deps = makeDeps(fetch, {
+      lookup: lookupMap({ 'v2ex.com': ['127.0.0.1'] }),
+    });
+    expect(await fetchPublicSource('https://v2ex.com/', 'page', deps)).toEqual({
+      ok: false,
+      error: 'NOT_ALLOWED',
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects when any resolved address is private', async () => {
+    const fetch = vi.fn(async () => htmlResponse('x'));
+    const result = await fetchPublicSource(
+      'https://mixed.v2ex.com/',
+      'page',
+      makeDeps(fetch),
+    );
+    expect(result).toEqual({ ok: false, error: 'NOT_ALLOWED' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('reports NETWORK when DNS lookup fails', async () => {
+    const fetch = vi.fn(async () => htmlResponse('x'));
+    const deps = makeDeps(fetch, { lookup: lookupMap({}) });
+    expect(await fetchPublicSource('https://v2ex.com/', 'page', deps)).toEqual({
+      ok: false,
+      error: 'NETWORK',
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('follows an allowlisted redirect and returns the last URL fetched', async () => {
+    const fetch = vi
+      .fn<(url: string, init: SourceFetchRequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(redirect('https://www.v2ex.com/t/2', 301))
+      .mockResolvedValueOnce(htmlResponse('<p>topic</p>'));
+    const result = await fetchPublicSource(
+      'https://v2ex.com/t/1',
+      'page',
+      makeDeps(fetch),
+    );
+    expect(result).toEqual({
+      ok: true,
+      kind: 'page',
+      finalUrl: 'https://www.v2ex.com/t/2',
+      html: '<p>topic</p>',
+    });
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual([
+      'https://v2ex.com/t/1',
+      'https://www.v2ex.com/t/2',
+    ]);
+  });
+
+  it('re-checks the allowlist on a redirect to another host', async () => {
+    const fetch = vi
+      .fn<(url: string, init: SourceFetchRequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(redirect('https://example.com/steal'));
+    const result = await fetchPublicSource(
+      'https://v2ex.com/t/1',
+      'page',
+      makeDeps(fetch),
+    );
+    expect(result).toEqual({ ok: false, error: 'NOT_ALLOWED' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-runs the DNS check on a redirect hop', async () => {
+    const fetch = vi
+      .fn<(url: string, init: SourceFetchRequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(redirect('https://internal.v2ex.com/admin'));
+    const result = await fetchPublicSource(
+      'https://v2ex.com/t/1',
+      'page',
+      makeDeps(fetch),
+    );
+    expect(result).toEqual({ ok: false, error: 'NOT_ALLOWED' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops after five redirects', async () => {
+    const fetch = vi.fn(async () => redirect('https://www.v2ex.com/loop', 302));
+    const result = await fetchPublicSource(
+      'https://v2ex.com/loop',
+      'page',
+      makeDeps(fetch),
+    );
+    expect(result).toEqual({ ok: false, error: 'HTTP_ERROR', status: 302 });
+    expect(fetch).toHaveBeenCalledTimes(6);
+  });
+
+  it.each([401, 403, 412, 451])('maps %i to BLOCKED', async (status) => {
+    const fetch = vi.fn(async () => new Response('no', { status }));
+    expect(
+      await fetchPublicSource('https://v2ex.com/', 'page', makeDeps(fetch)),
+    ).toEqual({ ok: false, error: 'BLOCKED', status });
+  });
+
+  it.each([404, 500])('maps %i to HTTP_ERROR', async (status) => {
+    const fetch = vi.fn(async () => new Response('no', { status }));
+    expect(
+      await fetchPublicSource('https://v2ex.com/', 'page', makeDeps(fetch)),
+    ).toEqual({ ok: false, error: 'HTTP_ERROR', status });
+  });
+
+  it('returns TOO_LARGE when the page exceeds the character cap', async () => {
+    const chunk = new TextEncoder().encode('a'.repeat(1000));
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        for (let i = 0; i < 10; i += 1) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const fetch = vi.fn(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+    );
+    const result = await fetchPublicSource(
+      'https://v2ex.com/',
+      'page',
+      makeDeps(fetch, { maxHtmlCharacters: 5000 }),
+    );
+    expect(result).toEqual({ ok: false, error: 'TOO_LARGE' });
+  });
+
+  it('returns TIMEOUT when the request never settles', async () => {
+    const fetch = vi.fn(() => new Promise<Response>(() => undefined));
+    const result = await fetchPublicSource(
+      'https://v2ex.com/',
+      'page',
+      makeDeps(fetch, { timeoutMs: 20 }),
+    );
+    expect(result).toEqual({ ok: false, error: 'TIMEOUT' });
+  });
+
+  it('returns NETWORK when fetch rejects', async () => {
+    const fetch = vi.fn(async () => {
+      throw new TypeError('net::ERR_CONNECTION_RESET');
+    });
+    expect(
+      await fetchPublicSource('https://v2ex.com/', 'page', makeDeps(fetch)),
+    ).toEqual({ ok: false, error: 'NETWORK' });
+  });
+
+  it('returns PDF bytes with a filename from the final URL', async () => {
+    const pdf = new TextEncoder().encode('%PDF-1.4\n%%EOF');
+    const fetch = vi.fn(
+      async () =>
+        new Response(pdf, {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+        }),
+    );
+    const result = await fetchPublicSource(
+      'https://www.w3.org/files/dummy%20file.pdf',
+      'pdf',
+      makeDeps(fetch),
+    );
+    expect(result.ok).toBe(true);
+    if (result.ok && result.kind === 'pdf') {
+      expect(result.filename).toBe('dummy file.pdf');
+      expect(result.finalUrl).toBe('https://www.w3.org/files/dummy%20file.pdf');
+      expect(new Uint8Array(result.bytes)).toEqual(pdf);
+    } else {
+      throw new Error('expected a pdf result');
+    }
+  });
+
+  it('accepts a PDF whose content-type is pdf even without the magic bytes', async () => {
+    const fetch = vi.fn(
+      async () =>
+        new Response('not really', {
+          status: 200,
+          headers: { 'content-type': 'application/pdf' },
+        }),
+    );
+    const result = await fetchPublicSource(
+      'https://w3.org/a.pdf',
+      'pdf',
+      makeDeps(fetch),
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  it('rejects a PDF response that is neither pdf-typed nor starts with %PDF', async () => {
+    const fetch = vi.fn(async () => htmlResponse('<html>login</html>'));
+    expect(
+      await fetchPublicSource('https://w3.org/a.pdf', 'pdf', makeDeps(fetch)),
+    ).toEqual({ ok: false, error: 'HTTP_ERROR', status: 200 });
+  });
+
+  it('returns TOO_LARGE when a PDF exceeds the byte cap', async () => {
+    const fetch = vi.fn(
+      async () =>
+        new Response(new Uint8Array(2000), {
+          status: 200,
+          headers: { 'content-type': 'application/pdf' },
+        }),
+    );
+    expect(
+      await fetchPublicSource(
+        'https://w3.org/a.pdf',
+        'pdf',
+        makeDeps(fetch, { maxPdfBytes: 1000 }),
+      ),
+    ).toEqual({ ok: false, error: 'TOO_LARGE' });
+  });
+});

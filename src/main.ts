@@ -6,9 +6,16 @@ import {
   nativeTheme,
   session,
   shell,
+  type Session,
 } from 'electron';
+import dns from 'node:dns';
 import path from 'node:path';
 import started from 'electron-squirrel-startup';
+import {
+  fetchPublicSource,
+  SOURCE_USER_AGENT,
+  type SourceFetchResult,
+} from './fetch-source';
 import { isAllowedOrigin, isSafeExternalUrl } from './security';
 
 if (started) {
@@ -99,6 +106,38 @@ function runDesktopApp() {
       overlayFor(theme === 'dark'),
     );
   });
+
+  // Dedicated, in-memory session for client-side source fetches: no persisted cookies or storage.
+  let sourceFetchSession: Session | undefined;
+  function getSourceFetchSession(): Session {
+    if (!sourceFetchSession) {
+      sourceFetchSession = session.fromPartition('notesploy-source-fetch');
+      sourceFetchSession.setUserAgent(SOURCE_USER_AGENT);
+      sourceFetchSession.setPermissionRequestHandler(
+        (_contents, _p, callback) => callback(false),
+      );
+    }
+    return sourceFetchSession;
+  }
+
+  // The web app asks for a page or PDF that the server could not fetch (see fetch-source.ts).
+  ipcMain.handle(
+    'notesploy:fetch-source',
+    (event, url: unknown, kind: unknown): Promise<SourceFetchResult> => {
+      const notAllowed: SourceFetchResult = { ok: false, error: 'NOT_ALLOWED' };
+      if (!isAllowedOrigin(event.senderFrame?.url ?? '', appUrl.origin)) {
+        return Promise.resolve(notAllowed);
+      }
+      if (typeof url !== 'string' || (kind !== 'page' && kind !== 'pdf')) {
+        return Promise.resolve(notAllowed);
+      }
+      const fetchSession = getSourceFetchSession();
+      return fetchPublicSource(url, kind, {
+        fetch: (target, init) => fetchSession.fetch(target, init),
+        lookup: (hostname) => dns.promises.lookup(hostname, { all: true }),
+      });
+    },
+  );
 
   function createWindow() {
     const mainWindow = new BrowserWindow({
