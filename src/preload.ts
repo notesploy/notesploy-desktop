@@ -1,8 +1,20 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { SourceFetchResult, SourceKind } from './fetch-source';
 
 contextBridge.exposeInMainWorld('notesployDesktop', {
   isDesktop: true,
   platform: process.platform,
+  // Fetches a blocked public page or PDF from this machine. The main process checks the
+  // sender, the allowlist and private addresses again; the arguments are checked here first.
+  fetchPublicSource: (
+    url: string,
+    kind: SourceKind,
+  ): Promise<SourceFetchResult> => {
+    if (typeof url !== 'string' || (kind !== 'page' && kind !== 'pdf')) {
+      return Promise.resolve({ ok: false, error: 'NOT_ALLOWED' });
+    }
+    return ipcRenderer.invoke('notesploy:fetch-source', url, kind);
+  },
 });
 
 // Report the page's light/dark theme to the main process so the window's caption
