@@ -11,11 +11,8 @@ import {
 import dns from 'node:dns';
 import path from 'node:path';
 import started from 'electron-squirrel-startup';
-import {
-  fetchPublicSource,
-  SOURCE_USER_AGENT,
-  type SourceFetchResult,
-} from './fetch-source';
+import { fetchPublicSource, SOURCE_USER_AGENT } from './fetch-source';
+import { createFetchSourceHandler } from './fetch-source-ipc';
 import { isAllowedOrigin, isSafeExternalUrl } from './security';
 
 if (started) {
@@ -123,20 +120,16 @@ function runDesktopApp() {
   // The web app asks for a page or PDF that the server could not fetch (see fetch-source.ts).
   ipcMain.handle(
     'notesploy:fetch-source',
-    (event, url: unknown, kind: unknown): Promise<SourceFetchResult> => {
-      const notAllowed: SourceFetchResult = { ok: false, error: 'NOT_ALLOWED' };
-      if (!isAllowedOrigin(event.senderFrame?.url ?? '', appUrl.origin)) {
-        return Promise.resolve(notAllowed);
-      }
-      if (typeof url !== 'string' || (kind !== 'page' && kind !== 'pdf')) {
-        return Promise.resolve(notAllowed);
-      }
-      const fetchSession = getSourceFetchSession();
-      return fetchPublicSource(url, kind, {
-        fetch: (target, init) => fetchSession.fetch(target, init),
-        lookup: (hostname) => dns.promises.lookup(hostname, { all: true }),
-      });
-    },
+    createFetchSourceHandler({
+      appOrigin: appUrl.origin,
+      run: (url, kind) => {
+        const fetchSession = getSourceFetchSession();
+        return fetchPublicSource(url, kind, {
+          fetch: (target, init) => fetchSession.fetch(target, init),
+          lookup: (hostname) => dns.promises.lookup(hostname, { all: true }),
+        });
+      },
+    }),
   );
 
   function createWindow() {

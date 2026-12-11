@@ -16,8 +16,12 @@ export const SOURCE_FETCH_TIMEOUT_MS = 15_000;
 export const SOURCE_MAX_REDIRECTS = 5;
 export const SOURCE_MAX_HTML_CHARACTERS = 2_000_000;
 export const SOURCE_MAX_PDF_BYTES = 50 * 1024 * 1024;
-export const SOURCE_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+// Same UA as the server. Measured from a home IP, a Chrome-style UA without cookies gets
+// 403/412 from these sites, while this honest UA gets 200.
+export const SOURCE_USER_AGENT = 'Notesploy/1.0 (public article capture)';
+export const SOURCE_ACCEPT_PAGE = 'text/html,application/xhtml+xml';
+export const SOURCE_ACCEPT_PDF = 'application/pdf';
+const CHARSET_SNIFF_BYTES = 2048;
 
 const BLOCKED_STATUSES = new Set([401, 403, 412, 451]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -29,6 +33,8 @@ export type SourceFetchError =
   | 'BLOCKED'
   | 'HTTP_ERROR'
   | 'TOO_LARGE'
+  | 'UNSUPPORTED_CONTENT'
+  | 'BUSY'
   | 'TIMEOUT'
   | 'NETWORK';
 
@@ -51,6 +57,7 @@ export interface LookupAddress {
 export interface SourceFetchRequestInit {
   redirect: 'manual';
   credentials: 'omit';
+  headers: Record<string, string>;
   signal: AbortSignal;
 }
 
@@ -72,11 +79,15 @@ export function parseAllowedSourceUrl(input: string): URL | null {
   }
   if (url.protocol !== 'https:') return null;
   if (url.username !== '' || url.password !== '') return null;
+  if (url.port !== '' && url.port !== '443') return null;
   const host = url.hostname.toLowerCase().replace(/\.$/, '');
   const allowed = SOURCE_ALLOWED_HOSTS.some(
     (domain) => host === domain || host.endsWith(`.${domain}`),
   );
-  return allowed ? url : null;
+  if (!allowed) return null;
+  // Normalise a trailing-dot host so lookups, requests and finalUrl use the bare name.
+  url.hostname = host;
+  return url;
 }
 
 /** True for any address that must never be fetched: private, loopback, link-local, unique-local, CGNAT, unspecified, multicast, or not an IP at all (fail closed). */
@@ -108,8 +119,11 @@ function isPrivateIPv4(address: string): boolean {
     (a === 169 && b === 254) || // 169.254.0.0/16 link-local
     (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 private
     (a === 192 && b === 0 && c === 0) || // 192.0.0.0/24 IETF protocol assignments
+    (a === 192 && b === 0 && c === 2) || // 192.0.2.0/24 documentation
     (a === 192 && b === 168) || // 192.168.0.0/16 private
     (a === 198 && (b === 18 || b === 19)) || // 198.18.0.0/15 benchmarking
+    (a === 198 && b === 51 && c === 100) || // 198.51.100.0/24 documentation
+    (a === 203 && b === 0 && c === 113) || // 203.0.113.0/24 documentation
     a >= 224 // multicast, reserved, broadcast
   );
 }
@@ -175,6 +189,8 @@ function isPrivateIPv6(address: string): boolean {
   if (g[0] === 0x2002) {
     return isPrivateIPv4(ipv4FromGroups(g[1], g[2]));
   }
+  // 2001::/32 Teredo and 2001:db8::/32 documentation.
+  if (g[0] === 0x2001 && (g[1] === 0 || g[1] === 0x0db8)) return true;
   // fe80::/10 link-local.
   if ((g[0] & 0xffc0) === 0xfe80) return true;
   // fc00::/7 unique-local.
@@ -212,6 +228,9 @@ export async function checkSourceHop(
   const url = parseAllowedSourceUrl(input);
   if (!url) return { ok: false, error: 'NOT_ALLOWED' };
 
+  // Best-effort only: Chromium resolves the name again when it connects, so a DNS
+  // rebinding answer can differ from this one. The allowlist above is the real guard;
+  // this check just rejects obviously internal answers. IP pinning is deliberately not attempted.
   let addresses: LookupAddress[];
   try {
     addresses = await lookup(url.hostname);
@@ -250,13 +269,35 @@ function discardBody(response: Response): void {
   void response.body?.cancel().catch(() => undefined);
 }
 
-function charsetDecoder(contentType: string | null): TextDecoder {
-  const charset = /charset=["']?([^;"'\s]+)/i.exec(contentType ?? '')?.[1];
+function decoderFor(label: string | undefined): TextDecoder {
   try {
-    return new TextDecoder(charset ?? 'utf-8');
+    return new TextDecoder(label ?? 'utf-8');
   } catch {
-    return new TextDecoder('utf-8');
+    return new TextDecoder('utf-8'); // unknown label
   }
+}
+
+function headerCharset(contentType: string | null): string | undefined {
+  return /charset=["']?([^;"'\s]+)/i.exec(contentType ?? '')?.[1];
+}
+
+/** Finds `<meta charset=...>` or `<meta http-equiv="Content-Type" content="...charset=...">` in the first bytes. */
+function sniffMetaCharset(bytes: Uint8Array): string | undefined {
+  const head = new TextDecoder('latin1').decode(
+    bytes.subarray(0, CHARSET_SNIFF_BYTES),
+  );
+  return /<meta[^>]+?charset\s*=\s*["']?([^"'\s;>/]+)/i.exec(head)?.[1];
+}
+
+function concatBytes(chunks: Uint8Array[]): Uint8Array {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 async function readText(
@@ -266,16 +307,44 @@ async function readText(
 ): Promise<string | 'TOO_LARGE'> {
   if (!response.body) return '';
   const reader = response.body.getReader();
-  const decoder = charsetDecoder(response.headers.get('content-type'));
+  const fromHeader = headerCharset(response.headers.get('content-type'));
+  let decoder: TextDecoder | undefined = fromHeader
+    ? decoderFor(fromHeader)
+    : undefined;
+  let pending: Uint8Array[] = [];
+  let pendingBytes = 0;
   let text = '';
+
+  const feed = (bytes: Uint8Array): boolean => {
+    text += decoder!.decode(bytes, { stream: true });
+    if (text.length > maxCharacters) {
+      void reader.cancel().catch(() => undefined);
+      return false;
+    }
+    return true;
+  };
+
   for (;;) {
     const chunk = await untilAborted(reader.read(), signal);
     if (chunk.done) break;
-    text += decoder.decode(chunk.value, { stream: true });
-    if (text.length > maxCharacters) {
-      void reader.cancel().catch(() => undefined);
-      return 'TOO_LARGE';
+    if (!decoder) {
+      // No charset in the header: buffer the first ~2 KB and sniff the meta tag.
+      pending.push(chunk.value);
+      pendingBytes += chunk.value.byteLength;
+      if (pendingBytes < CHARSET_SNIFF_BYTES) continue;
+      const head = concatBytes(pending);
+      pending = [];
+      decoder = decoderFor(sniffMetaCharset(head));
+      if (!feed(head)) return 'TOO_LARGE';
+      continue;
     }
+    if (!feed(chunk.value)) return 'TOO_LARGE';
+  }
+  if (!decoder) {
+    const head = concatBytes(pending);
+    decoder = decoderFor(sniffMetaCharset(head));
+    pending = [];
+    text += decoder.decode(head, { stream: true });
   }
   text += decoder.decode();
   return text.length > maxCharacters ? 'TOO_LARGE' : text;
@@ -372,6 +441,10 @@ async function fetchWithHops(
       deps.fetch(finalUrl, {
         redirect: 'manual',
         credentials: 'omit',
+        headers: {
+          'User-Agent': SOURCE_USER_AGENT,
+          Accept: kind === 'page' ? SOURCE_ACCEPT_PAGE : SOURCE_ACCEPT_PDF,
+        },
         signal,
       }),
       signal,
@@ -404,6 +477,17 @@ async function fetchWithHops(
     }
 
     if (kind === 'page') {
+      const contentType = (response.headers.get('content-type') ?? '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (
+        contentType !== 'text/html' &&
+        contentType !== 'application/xhtml+xml'
+      ) {
+        discardBody(response);
+        return { ok: false, error: 'UNSUPPORTED_CONTENT' };
+      }
       const html = await readText(
         response,
         signal,
