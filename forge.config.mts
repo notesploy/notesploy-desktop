@@ -3,8 +3,10 @@ import { fileURLToPath } from 'node:url';
 import type { ForgeConfig } from '@electron-forge/shared-types';
 import { MakerSquirrel } from '@electron-forge/maker-squirrel';
 import { MakerZIP } from '@electron-forge/maker-zip';
+import { MakerDMG } from '@electron-forge/maker-dmg';
 import { MakerDeb } from '@electron-forge/maker-deb';
 import { MakerRpm } from '@electron-forge/maker-rpm';
+import { PublisherGitHub } from '@electron-forge/publisher-github';
 import { VitePlugin } from '@electron-forge/plugin-vite';
 import { FusesPlugin } from '@electron-forge/plugin-fuses';
 import { FuseV1Options, FuseVersion } from '@electron/fuses';
@@ -13,20 +15,98 @@ const iconsDirectory = fileURLToPath(
   new URL('./assets/icons', import.meta.url),
 );
 const appIcon = path.join(iconsDirectory, 'notesploy');
-const linuxOptions = { bin: 'Notesploy', icon: `${appIcon}.png` };
+
+// The Windows installer's icon is fetched from GitHub by Squirrel when the app is
+// updated. Keep this pointed at the icon on the default branch.
+const windowsIconUrl =
+  'https://raw.githubusercontent.com/notesploy/notesploy-desktop/main/assets/icons/notesploy.ico';
+
+// Signing is opt-in. Builds without these variables stay unsigned, which is
+// the current beta state. See RELEASE.md for the setup steps.
+const appleId = process.env.APPLE_ID;
+const applePassword = process.env.APPLE_APP_SPECIFIC_PASSWORD;
+const appleTeamId = process.env.APPLE_TEAM_ID;
+const appleApiKey = process.env.APPLE_API_KEY;
+const appleApiKeyId = process.env.APPLE_API_KEY_ID;
+const appleApiIssuer = process.env.APPLE_API_ISSUER;
+
+const macSigning =
+  appleId && applePassword && appleTeamId
+    ? {
+        osxSign: {},
+        osxNotarize: {
+          appleId,
+          appleIdPassword: applePassword,
+          teamId: appleTeamId,
+        },
+      }
+    : appleApiKey && appleApiKeyId && appleApiIssuer
+      ? {
+          osxSign: {},
+          osxNotarize: {
+            tool: 'notarytool' as const,
+            appleApiKey,
+            appleApiKeyId,
+            appleApiIssuer,
+          },
+        }
+      : {};
+
+// Windows code signing (for example Azure Trusted Signing) is passed to Squirrel
+// as a signtool parameter string when WINDOWS_SIGN_PARAMS is set.
+const windowsSigning = process.env.WINDOWS_SIGN_PARAMS
+  ? { signWithParams: process.env.WINDOWS_SIGN_PARAMS }
+  : {};
+
+const linuxOptions = {
+  bin: 'Notesploy',
+  icon: `${appIcon}.png`,
+  productName: 'Notesploy',
+  genericName: 'Notes',
+  description: 'Notesploy desktop app for saving and organizing notes',
+  categories: ['Office', 'Utility'] as ('Office' | 'Utility')[],
+  mimeType: ['x-scheme-handler/notesploy-desktop'],
+};
 
 const config: ForgeConfig = {
   packagerConfig: {
     asar: true,
     icon: appIcon,
     extraResource: iconsDirectory,
+    appBundleId: 'com.notesploy.desktop',
+    appCategoryType: 'public.app-category.productivity',
+    appCopyright: 'Copyright © 2026 Notesploy',
+    protocols: [{ name: 'Notesploy', schemes: ['notesploy-desktop'] }],
+    win32metadata: {
+      CompanyName: 'Notesploy',
+      ProductName: 'Notesploy',
+    },
+    ...macSigning,
   },
   rebuildConfig: {},
   makers: [
-    new MakerSquirrel({ setupIcon: `${appIcon}.ico` }),
+    new MakerSquirrel({
+      name: 'Notesploy',
+      title: 'Notesploy',
+      setupExe: 'Notesploy-Setup.exe',
+      setupIcon: `${appIcon}.ico`,
+      iconUrl: windowsIconUrl,
+      ...windowsSigning,
+    }),
+    // ZIP is the macOS update payload that update.electronjs.org serves.
     new MakerZIP({}, ['darwin']),
+    new MakerDMG({ icon: `${appIcon}.icns`, format: 'ULFO' }, ['darwin']),
     new MakerRpm({ options: linuxOptions }),
     new MakerDeb({ options: linuxOptions }),
+  ],
+  publishers: [
+    // `npm run publish` creates a draft release. A person checks the assets and
+    // publishes it. Prereleases are not served to auto-updates.
+    new PublisherGitHub({
+      repository: { owner: 'notesploy', name: 'notesploy-desktop' },
+      prerelease: false,
+      draft: true,
+    }),
   ],
   plugins: [
     new VitePlugin({

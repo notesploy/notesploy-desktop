@@ -1,7 +1,7 @@
 {
   "name": "notesploy-desktop",
   "productName": "Notesploy",
-  "version": "1.0.0",
+  "version": "0.9.0",
   "private": true,
   "description": "Notesploy desktop app",
   "keywords": [],
@@ -15,6 +15,7 @@
     "start": "electron-forge start",
     "package": "electron-forge package",
     "make": "electron-forge make",
+    "publish": "electron-forge publish",
     "release": "electron-forge release",
     "lint": "oxlint && oxfmt --check",
     "lint:fix": "oxlint --fix && oxfmt --write",
@@ -24,15 +25,16 @@
   "devDependencies": {
     "@electron-forge/cli": "^8.0.1",
     "@electron-forge/maker-deb": "^8.0.1",
+    "@electron-forge/maker-dmg": "^8.1.2",
     "@electron-forge/maker-rpm": "^8.0.1",
     "@electron-forge/maker-squirrel": "^8.0.1",
     "@electron-forge/maker-zip": "^8.0.1",
-    "@electron-forge/plugin-auto-unpack-natives": "^8.0.1",
     "@electron-forge/plugin-fuses": "^8.0.1",
     "@electron-forge/plugin-vite": "^8.0.1",
+    "@electron-forge/publisher-github": "^8.1.2",
     "@electron/fuses": "^2.1.3",
     "@types/electron-squirrel-startup": "^1.0.2",
-    "electron": "45.6.1",
+    "electron": "45.8.1",
     "oxfmt": "^0.41.0",
     "oxlint": "^1.96.0",
     "typescript": "^6.0.3",
@@ -40,6 +42,7 @@
     "vitest": "^5.1.2"
   },
   "dependencies": {
-    "electron-squirrel-startup": "^1.0.1"
+    "electron-squirrel-startup": "^1.0.1",
+    "update-electron-app": "^3.3.0"
   }
 }
