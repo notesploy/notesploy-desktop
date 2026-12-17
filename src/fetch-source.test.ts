@@ -160,6 +160,15 @@ describe('filenameFromUrl', () => {
     expect(filenameFromUrl('https://w3.org/')).toBe('document.pdf');
   });
 
+  it('never returns a name with a path separator from %2F or %5C', () => {
+    const slash = filenameFromUrl('https://w3.org/a/b%2Fc.pdf');
+    const backslash = filenameFromUrl('https://w3.org/a/d%5Ce.pdf');
+    expect(slash).toBe('b_c.pdf');
+    expect(backslash).toBe('d_e.pdf');
+    expect(slash).not.toMatch(/[/\\]/);
+    expect(backslash).not.toMatch(/[/\\]/);
+  });
+
   it('keeps malformed percent-encoding as-is', () => {
     expect(filenameFromUrl('https://w3.org/a/%E0%A4%A.pdf')).toBe(
       '%E0%A4%A.pdf',

@@ -209,8 +209,11 @@ export function filenameFromUrl(finalUrl: string): string {
   } catch {
     decoded = last;
   }
+  // Decoding can reintroduce separators (%2F, %5C), so both are replaced with '_'.
   const safe = [...decoded]
-    .map((char) => (char === '\\' || char.charCodeAt(0) < 0x20 ? '_' : char))
+    .map((char) =>
+      char === '/' || char === '\\' || char.charCodeAt(0) < 0x20 ? '_' : char,
+    )
     .join('')
     .trim();
   return safe || 'document.pdf';

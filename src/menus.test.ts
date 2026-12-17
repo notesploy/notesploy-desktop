@@ -1,0 +1,377 @@
+import type { ContextMenuParams, MenuItemConstructorOptions } from 'electron';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  buildAppMenuTemplate,
+  buildContextMenuTemplate,
+  HELP_URL,
+  REPORT_ISSUE_URL,
+} from './menus';
+
+type Item = MenuItemConstructorOptions;
+
+function appOptions(
+  overrides: Partial<Parameters<typeof buildAppMenuTemplate>[0]> = {},
+) {
+  return {
+    platform: 'darwin' as NodeJS.Platform,
+    isPackaged: true,
+    appName: 'Notesploy',
+    onPrint: vi.fn(),
+    onQuickCapture: vi.fn(),
+    onOpenSettings: vi.fn(),
+    onOpenLink: vi.fn(),
+    ...overrides,
+  };
+}
+
+function contextOptions(
+  overrides: Partial<Parameters<typeof buildContextMenuTemplate>[1]> = {},
+) {
+  return {
+    isPackaged: true,
+    onOpenLink: vi.fn(),
+    onCopyLink: vi.fn(),
+    onInspect: vi.fn(),
+    onCopyImage: vi.fn(),
+    onReplaceMisspelling: vi.fn(),
+    onAddToDictionary: vi.fn(),
+    ...overrides,
+  };
+}
+
+const NO_EDIT_FLAGS = {
+  canUndo: false,
+  canRedo: false,
+  canCut: false,
+  canCopy: false,
+  canPaste: false,
+  canDelete: false,
+  canSelectAll: false,
+  canEditRichly: false,
+};
+
+function params(overrides: Record<string, unknown> = {}): ContextMenuParams {
+  return {
+    x: 10,
+    y: 20,
+    linkURL: '',
+    mediaType: 'none',
+    isEditable: false,
+    misspelledWord: '',
+    dictionarySuggestions: [],
+    editFlags: { ...NO_EDIT_FLAGS },
+    ...overrides,
+  } as unknown as ContextMenuParams;
+}
+
+// Calls an item's click handler; the tests only care about the injected callback.
+function press(item: Item | undefined) {
+  if (!item?.click) throw new Error('item has no click handler');
+  (item.click as () => void)();
+}
+
+function find(
+  items: Item[],
+  match: { label?: string; role?: string },
+): Item | undefined {
+  for (const item of items) {
+    if (
+      (match.label === undefined || item.label === match.label) &&
+      (match.role === undefined || item.role === match.role)
+    ) {
+      return item;
+    }
+    if (item.submenu) {
+      const nested = find(item.submenu as Item[], match);
+      if (nested) return nested;
+    }
+  }
+  return undefined;
+}
+
+function labels(items: Item[]): string[] {
+  return items.map((item) => item.label ?? item.role ?? item.type ?? '');
+}
+
+describe('buildAppMenuTemplate on macOS', () => {
+  it('has the standard app, file, edit, view, window and help menus', () => {
+    const template = buildAppMenuTemplate(appOptions());
+    expect(labels(template)).toEqual([
+      'Notesploy',
+      'File',
+      'editMenu',
+      'View',
+      'windowMenu',
+      'Help',
+    ]);
+  });
+
+  it('puts About, Settings, hide and quit in the app menu', () => {
+    const template = buildAppMenuTemplate(appOptions());
+    const app = template[0].submenu as Item[];
+    expect(find(app, { role: 'about' })).toBeDefined();
+    expect(find(app, { role: 'hide' })).toBeDefined();
+    expect(find(app, { role: 'hideOthers' })).toBeDefined();
+    expect(find(app, { role: 'quit' })).toBeDefined();
+    expect(find(app, { label: 'Settings…' })?.accelerator).toBe('Cmd+,');
+  });
+
+  it('opens settings through the injected callback', () => {
+    const options = appOptions();
+    const template = buildAppMenuTemplate(options);
+    press(find(template, { label: 'Settings…' }));
+    expect(options.onOpenSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows Check for updates only when a callback is provided', () => {
+    const without = buildAppMenuTemplate(appOptions());
+    expect(find(without, { label: 'Check for updates…' })).toBeUndefined();
+
+    const onCheckForUpdates = vi.fn();
+    const withUpdates = buildAppMenuTemplate(appOptions({ onCheckForUpdates }));
+    press(find(withUpdates, { label: 'Check for updates…' }));
+    expect(onCheckForUpdates).toHaveBeenCalledTimes(1);
+  });
+
+  it('wires File items to quick capture, close and print', () => {
+    const options = appOptions();
+    const template = buildAppMenuTemplate(options);
+    press(find(template, { label: 'Quick capture…' }));
+    expect(options.onQuickCapture).toHaveBeenCalledTimes(1);
+    expect(find(template, { role: 'close' })).toBeDefined();
+    const print = find(template, { label: 'Print…' });
+    expect(print?.accelerator).toBe('CmdOrCtrl+P');
+    press(print);
+    expect(options.onPrint).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the edit role so copy, paste, undo and select all work', () => {
+    const template = buildAppMenuTemplate(appOptions());
+    expect(find(template, { role: 'editMenu' })).toBeDefined();
+  });
+
+  it('includes reload, zoom and fullscreen in the view menu', () => {
+    const template = buildAppMenuTemplate(appOptions());
+    const view = find(template, { label: 'View' }) as Item;
+    expect(find(view.submenu as Item[], { role: 'reload' })).toBeDefined();
+    expect(find(view.submenu as Item[], { role: 'forceReload' })).toBeDefined();
+    expect(
+      find(view.submenu as Item[], { role: 'togglefullscreen' }),
+    ).toBeDefined();
+    expect(find(view.submenu as Item[], { role: 'zoomIn' })?.accelerator).toBe(
+      'CmdOrCtrl+=',
+    );
+    expect(find(view.submenu as Item[], { role: 'zoomOut' })?.accelerator).toBe(
+      'CmdOrCtrl+-',
+    );
+    expect(
+      find(view.submenu as Item[], { role: 'resetZoom' })?.accelerator,
+    ).toBe('CmdOrCtrl+0');
+  });
+
+  it('has no Find item until an in-app find bar exists', () => {
+    const template = buildAppMenuTemplate(appOptions());
+    expect(find(template, { label: 'Find…' })).toBeUndefined();
+  });
+
+  it('hides toggleDevTools in packaged builds and shows it in development', () => {
+    const packaged = buildAppMenuTemplate(appOptions({ isPackaged: true }));
+    expect(find(packaged, { role: 'toggleDevTools' })).toBeUndefined();
+
+    const dev = buildAppMenuTemplate(appOptions({ isPackaged: false }));
+    expect(find(dev, { role: 'toggleDevTools' })).toBeDefined();
+  });
+
+  it('opens the help and issue links through onOpenLink', () => {
+    const options = appOptions();
+    const template = buildAppMenuTemplate(options);
+    press(find(template, { label: 'Notesploy help' }));
+    press(find(template, { label: 'Report an issue' }));
+    expect(options.onOpenLink).toHaveBeenNthCalledWith(1, HELP_URL);
+    expect(options.onOpenLink).toHaveBeenNthCalledWith(2, REPORT_ISSUE_URL);
+    expect(HELP_URL).toBe('https://notesploy.com');
+    expect(REPORT_ISSUE_URL.startsWith('mailto:')).toBe(true);
+  });
+});
+
+describe('buildAppMenuTemplate on Windows and Linux', () => {
+  it.each(['win32', 'linux'] as const)(
+    'sets file, edit and view menus only on %s',
+    (platform) => {
+      const template = buildAppMenuTemplate(appOptions({ platform }));
+      expect(labels(template)).toEqual(['File', 'editMenu', 'View']);
+    },
+  );
+
+  it('still drives Print, quick capture and zoom accelerators', () => {
+    const options = appOptions({ platform: 'win32', isPackaged: false });
+    const template = buildAppMenuTemplate(options);
+    expect(find(template, { label: 'Print…' })?.accelerator).toBe(
+      'CmdOrCtrl+P',
+    );
+    expect(find(template, { role: 'zoomIn' })?.accelerator).toBe('CmdOrCtrl+=');
+    expect(find(template, { role: 'toggleDevTools' })).toBeDefined();
+    press(find(template, { label: 'Quick capture…' }));
+    press(find(template, { label: 'Print…' }));
+    expect(options.onQuickCapture).toHaveBeenCalledTimes(1);
+    expect(options.onPrint).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides toggleDevTools in packaged Windows builds', () => {
+    const template = buildAppMenuTemplate(
+      appOptions({ platform: 'win32', isPackaged: true }),
+    );
+    expect(find(template, { role: 'toggleDevTools' })).toBeUndefined();
+  });
+});
+
+describe('buildContextMenuTemplate', () => {
+  it('returns an empty list when nothing applies in a packaged build', () => {
+    expect(buildContextMenuTemplate(params(), contextOptions())).toEqual([]);
+  });
+
+  it('offers Inspect only in unpackaged builds and passes the cursor position', () => {
+    expect(
+      buildContextMenuTemplate(params(), contextOptions({ isPackaged: true })),
+    ).toEqual([]);
+
+    const options = contextOptions({ isPackaged: false });
+    const items = buildContextMenuTemplate(params(), options);
+    press(find(items, { label: 'Inspect element' }));
+    expect(options.onInspect).toHaveBeenCalledWith(10, 20);
+  });
+
+  it('shows spelling suggestions and Add to dictionary in editable fields', () => {
+    const options = contextOptions();
+    const items = buildContextMenuTemplate(
+      params({
+        isEditable: true,
+        misspelledWord: 'notsploy',
+        dictionarySuggestions: ['Notesploy', 'notesploy'],
+        editFlags: {
+          ...NO_EDIT_FLAGS,
+          canCut: true,
+          canCopy: true,
+          canPaste: true,
+          canSelectAll: true,
+        },
+      }),
+      options,
+    );
+    expect(labels(items).slice(0, 4)).toEqual([
+      'Notesploy',
+      'notesploy',
+      'Add to dictionary',
+      'separator',
+    ]);
+    press(find(items, { label: 'Notesploy' }));
+    expect(options.onReplaceMisspelling).toHaveBeenCalledWith('Notesploy');
+    press(find(items, { label: 'Add to dictionary' }));
+    expect(options.onAddToDictionary).toHaveBeenCalledWith('notsploy');
+  });
+
+  it('skips spelling items when the field is not editable', () => {
+    const items = buildContextMenuTemplate(
+      params({
+        misspelledWord: 'notsploy',
+        dictionarySuggestions: ['Notesploy'],
+      }),
+      contextOptions(),
+    );
+    expect(find(items, { label: 'Add to dictionary' })).toBeUndefined();
+    expect(find(items, { label: 'Notesploy' })).toBeUndefined();
+  });
+
+  it('enables cut, copy, paste and select all in editable fields from editFlags', () => {
+    const items = buildContextMenuTemplate(
+      params({
+        isEditable: true,
+        editFlags: {
+          ...NO_EDIT_FLAGS,
+          canCut: false,
+          canCopy: true,
+          canPaste: true,
+          canSelectAll: true,
+        },
+      }),
+      contextOptions(),
+    );
+    expect(find(items, { role: 'cut' })?.enabled).toBe(false);
+    expect(find(items, { role: 'copy' })?.enabled).toBe(true);
+    expect(find(items, { role: 'paste' })?.enabled).toBe(true);
+    expect(find(items, { role: 'selectAll' })?.enabled).toBe(true);
+  });
+
+  it('offers only copy and select all on read-only content, based on editFlags', () => {
+    const items = buildContextMenuTemplate(
+      params({ editFlags: { ...NO_EDIT_FLAGS, canCopy: true } }),
+      contextOptions(),
+    );
+    expect(find(items, { role: 'copy' })).toBeDefined();
+    expect(find(items, { role: 'cut' })).toBeUndefined();
+    expect(find(items, { role: 'paste' })).toBeUndefined();
+    expect(find(items, { role: 'selectAll' })).toBeUndefined();
+  });
+
+  it('adds open and copy link items for links with the right URL', () => {
+    const options = contextOptions();
+    const url = 'https://example.com/article';
+    const items = buildContextMenuTemplate(params({ linkURL: url }), options);
+    press(find(items, { label: 'Open link in browser' }));
+    press(find(items, { label: 'Copy link address' }));
+    expect(options.onOpenLink).toHaveBeenCalledWith(url);
+    expect(options.onCopyLink).toHaveBeenCalledWith(url);
+  });
+
+  it.each([
+    'javascript:alert(1)',
+    'file:///C:/Users/secret.txt',
+    'notesploy-desktop://open?path=/library',
+  ])('does not offer Open link in browser for %s', (url) => {
+    const items = buildContextMenuTemplate(
+      params({ linkURL: url }),
+      contextOptions(),
+    );
+    expect(find(items, { label: 'Open link in browser' })).toBeUndefined();
+    expect(find(items, { label: 'Copy link address' })).toBeDefined();
+  });
+
+  it('offers Open link in browser for mailto links', () => {
+    const items = buildContextMenuTemplate(
+      params({ linkURL: 'mailto:hello@example.com' }),
+      contextOptions(),
+    );
+    expect(find(items, { label: 'Open link in browser' })).toBeDefined();
+  });
+
+  it('adds Copy image only for image media, with the cursor position', () => {
+    const options = contextOptions();
+    const items = buildContextMenuTemplate(
+      params({ mediaType: 'image' }),
+      options,
+    );
+    press(find(items, { label: 'Copy image' }));
+    expect(options.onCopyImage).toHaveBeenCalledWith(10, 20);
+
+    const video = buildContextMenuTemplate(
+      params({ mediaType: 'video' }),
+      contextOptions(),
+    );
+    expect(find(video, { label: 'Copy image' })).toBeUndefined();
+  });
+
+  it('separates groups without leading or trailing separators', () => {
+    const items = buildContextMenuTemplate(
+      params({ linkURL: 'https://example.com', mediaType: 'image' }),
+      contextOptions({ isPackaged: false }),
+    );
+    const types = items.map((item) => item.type ?? 'item');
+    expect(types[0]).not.toBe('separator');
+    expect(types[types.length - 1]).not.toBe('separator');
+    for (let i = 1; i < types.length; i += 1) {
+      expect(types[i] === 'separator' && types[i - 1] === 'separator').toBe(
+        false,
+      );
+    }
+  });
+});

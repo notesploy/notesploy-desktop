@@ -1,5 +1,9 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { SourceFetchResult, SourceKind } from './fetch-source';
+import type {
+  BrowserSignInProvider,
+  BrowserSignInStartResult,
+} from './browser-sign-in';
 
 contextBridge.exposeInMainWorld('notesployDesktop', {
   isDesktop: true,
@@ -14,6 +18,19 @@ contextBridge.exposeInMainWorld('notesployDesktop', {
       return Promise.resolve({ ok: false, error: 'NOT_ALLOWED' });
     }
     return ipcRenderer.invoke('notesploy:fetch-source', url, kind);
+  },
+  // Opens Google or Apple sign-in in the system browser. The main process checks the sender too.
+  startBrowserSignIn: (
+    provider: BrowserSignInProvider,
+  ): Promise<BrowserSignInStartResult> => {
+    if (provider !== 'google' && provider !== 'apple') {
+      return Promise.resolve({ ok: false, error: 'NOT_ALLOWED' });
+    }
+    return ipcRenderer.invoke('notesploy:start-browser-sign-in', provider);
+  },
+  // Abandons the sign-in in progress, if any.
+  cancelBrowserSignIn: (): void => {
+    ipcRenderer.send('notesploy:cancel-browser-sign-in');
   },
 });
 

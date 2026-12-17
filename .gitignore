@@ -144,3 +144,6 @@ vite.config.ts.timestamp-*
 
 # Electron-Forge
 out/
+
+# graphify knowledge graph output (generated)
+graphify-out/

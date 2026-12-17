@@ -9,6 +9,10 @@ declare global {
         url: string,
         kind: 'page' | 'pdf',
       ) => Promise<import('./fetch-source').SourceFetchResult>;
+      readonly startBrowserSignIn: (
+        provider: import('./browser-sign-in').BrowserSignInProvider,
+      ) => Promise<import('./browser-sign-in').BrowserSignInStartResult>;
+      readonly cancelBrowserSignIn: () => void;
     };
   }
 }

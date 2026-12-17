@@ -1,0 +1,283 @@
+import { EventEmitter } from 'node:events';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  createBackgroundLifecycle,
+  showWindow,
+  type LifecycleWindow,
+} from './background';
+
+function fakeWindow(overrides: Partial<LifecycleWindow> = {}) {
+  const listeners = new Map<
+    string,
+    Array<(event: { preventDefault(): void }) => void>
+  >();
+  const win = {
+    on: vi.fn(
+      (
+        event: 'close' | 'session-end',
+        listener: (event: { preventDefault(): void }) => void,
+      ) => {
+        listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+      },
+    ),
+    hide: vi.fn(),
+    show: vi.fn(),
+    focus: vi.fn(),
+    isMinimized: vi.fn(() => false),
+    restore: vi.fn(),
+    isDestroyed: vi.fn(() => false),
+    ...overrides,
+  };
+  const fire = (event: 'close' | 'session-end') => {
+    const closeEvent = { preventDefault: vi.fn() };
+    for (const listener of listeners.get(event) ?? []) listener(closeEvent);
+    return closeEvent;
+  };
+  const close = () => fire('close');
+  const sessionEnd = () => fire('session-end');
+  return { win, close, sessionEnd };
+}
+
+function fakeApp() {
+  let activate: (() => void) | undefined;
+  const quit = vi.fn();
+  return {
+    app: {
+      on: vi.fn((_event: 'activate', listener: () => void) => {
+        activate = listener;
+      }),
+      quit,
+    },
+    quit,
+    activate: () => activate?.(),
+  };
+}
+
+// Stands in for electron's autoUpdater: an emitter that the updater fires before closing windows.
+function fakeUpdater() {
+  return new EventEmitter();
+}
+
+describe('createBackgroundLifecycle', () => {
+  it('hides the window instead of closing it on close', () => {
+    const { app } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({ platform: 'darwin', app });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    const event = close();
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(win.hide).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets the window close once quitting has started', () => {
+    const { app } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({ platform: 'win32', app });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    lifecycle.markQuitting();
+    expect(lifecycle.isQuitting()).toBe(true);
+    const event = close();
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(win.hide).not.toHaveBeenCalled();
+  });
+
+  it('hides a close that arrives before the updater signals quit', () => {
+    const { app } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({ platform: 'win32', app });
+    const updater = fakeUpdater();
+    lifecycle.attachUpdater(updater);
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    const event = close();
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(lifecycle.isQuitting()).toBe(false);
+  });
+
+  it('lets the close through when before-quit-for-update comes first, as quitAndInstall does', () => {
+    // Order from quitAndInstall(): before-quit-for-update fires, then the windows close.
+    const { app, quit } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({ platform: 'win32', app });
+    const updater = fakeUpdater();
+    lifecycle.attachUpdater(updater);
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+
+    updater.emit('before-quit-for-update');
+    const event = close();
+
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(win.hide).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+    expect(lifecycle.isQuitting()).toBe(true);
+  });
+
+  it('lets the window close on Windows session-end (shutdown, restart or log-off)', () => {
+    const { app } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({ platform: 'win32', app });
+    const { win, close, sessionEnd } = fakeWindow();
+    lifecycle.attach(win);
+    sessionEnd();
+    expect(lifecycle.isQuitting()).toBe(true);
+    const event = close();
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(win.hide).not.toHaveBeenCalled();
+  });
+
+  it('quits instead of hiding on Linux when there is no tray', () => {
+    const { app, quit } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'linux',
+      app,
+      hasTray: () => false,
+    });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    const event = close();
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(win.hide).not.toHaveBeenCalled();
+    expect(quit).toHaveBeenCalledTimes(1);
+    expect(lifecycle.isQuitting()).toBe(true);
+  });
+
+  it('quits instead of hiding on Windows when the tray could not be created', () => {
+    const { app, quit } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'win32',
+      app,
+      hasTray: () => false,
+    });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    close();
+    expect(win.hide).not.toHaveBeenCalled();
+    expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps hiding on macOS without a tray, because the dock brings the window back', () => {
+    const { app, quit } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'darwin',
+      app,
+      hasTray: () => false,
+    });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    const event = close();
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(quit).not.toHaveBeenCalled();
+  });
+
+  it('shows the tray hint only once on Windows and Linux', () => {
+    const { app } = fakeApp();
+    let shown = false;
+    const onFirstHide = vi.fn();
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'linux',
+      app,
+      onFirstHide,
+      hasShownHint: () => shown,
+      setShownHint: () => {
+        shown = true;
+      },
+    });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    close();
+    close();
+    close();
+    expect(win.hide).toHaveBeenCalledTimes(3);
+    expect(onFirstHide).toHaveBeenCalledTimes(1);
+    expect(shown).toBe(true);
+  });
+
+  it('does not call onFirstHide when a previous run already showed the hint', () => {
+    const { app } = fakeApp();
+    const onFirstHide = vi.fn();
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'win32',
+      app,
+      onFirstHide,
+      hasShownHint: () => true,
+      setShownHint: vi.fn(),
+    });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    close();
+    expect(onFirstHide).not.toHaveBeenCalled();
+  });
+
+  it('does not show the tray hint on macOS', () => {
+    const { app } = fakeApp();
+    const onFirstHide = vi.fn();
+    const setShownHint = vi.fn();
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'darwin',
+      app,
+      onFirstHide,
+      hasShownHint: () => false,
+      setShownHint,
+    });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    close();
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(onFirstHide).not.toHaveBeenCalled();
+    expect(setShownHint).not.toHaveBeenCalled();
+  });
+
+  it('shows the hidden window again on app activate', () => {
+    const { app, activate } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({ platform: 'darwin', app });
+    const { win } = fakeWindow();
+    lifecycle.attach(win);
+    activate();
+    expect(win.show).toHaveBeenCalledTimes(1);
+    expect(win.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('does nothing on activate when no window is attached', () => {
+    const { app, activate } = fakeApp();
+    createBackgroundLifecycle({ platform: 'darwin', app });
+    // A window that exists but was never attached must not be shown.
+    const { win } = fakeWindow();
+    activate();
+    expect(win.show).not.toHaveBeenCalled();
+    expect(win.focus).not.toHaveBeenCalled();
+  });
+
+  it('does nothing on activate when the attached window is destroyed', () => {
+    const { app, activate } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({ platform: 'darwin', app });
+    const { win } = fakeWindow({ isDestroyed: vi.fn(() => true) });
+    lifecycle.attach(win);
+    activate();
+    expect(win.show).not.toHaveBeenCalled();
+    expect(win.focus).not.toHaveBeenCalled();
+  });
+});
+
+describe('showWindow', () => {
+  it('restores a minimized window before showing and focusing it', () => {
+    const { win } = fakeWindow({ isMinimized: vi.fn(() => true) });
+    showWindow(win);
+    expect(win.restore).toHaveBeenCalledTimes(1);
+    expect(win.show).toHaveBeenCalledTimes(1);
+    expect(win.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not restore a window that is not minimized', () => {
+    const { win } = fakeWindow();
+    showWindow(win);
+    expect(win.restore).not.toHaveBeenCalled();
+    expect(win.show).toHaveBeenCalledTimes(1);
+  });
+
+  it('does nothing for a destroyed window', () => {
+    const { win } = fakeWindow({ isDestroyed: vi.fn(() => true) });
+    showWindow(win);
+    expect(win.show).not.toHaveBeenCalled();
+    expect(win.focus).not.toHaveBeenCalled();
+  });
+});

@@ -54,7 +54,7 @@ jobs:
   package:
     name: Package desktop (${{ matrix.os }})
     needs: checks
-    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.package_release)
+    if: github.ref == 'refs/heads/main' && inputs.package_release
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -91,3 +91,75 @@ jobs:
           name: notesploy-desktop-${{ matrix.os }}
           path: out/make/
           if-no-files-found: error
+
+  release:
+    name: Release desktop (${{ matrix.os }})
+    needs: checks
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    # One OS at a time: each job adds assets to the same draft release.
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    permissions:
+      contents: write
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Optional signing secrets. Empty values keep the build unsigned.
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      WINDOWS_SIGN_PARAMS: ${{ secrets.WINDOWS_SIGN_PARAMS }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history and all branches, so the tagged commit can be checked against main.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check tag matches package version
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          package_version="$(node -p "require('./package.json').version")"
+          if [ "$TAG_NAME" != "v$package_version" ]; then
+            echo "Tag $TAG_NAME does not match package.json version v$package_version." >&2
+            exit 1
+          fi
+
+      - name: Check tagged commit is on main
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          TAG_COMMIT: ${{ github.sha }}
+        run: |
+          if ! git merge-base --is-ancestor "$TAG_COMMIT" origin/main; then
+            echo "Tag $TAG_NAME points at a commit that is not on main." >&2
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Linux packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm fakeroot
+
+      - name: Make and publish draft release
+        run: npm run publish
