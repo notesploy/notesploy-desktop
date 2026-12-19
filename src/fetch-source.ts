@@ -4,13 +4,13 @@ import { isIP } from 'node:net';
 // session and DNS lookup are injected through SourceFetchDeps, so this module is unit-tested
 // without starting Electron (see fetch-source.test.ts).
 
-// Copied verbatim from notesploy-api/src/retrieval/client-fetch.ts. Keep the lists in sync.
-export const SOURCE_ALLOWED_HOSTS = [
-  'v2ex.com',
-  'bilibili.com',
-  'xiaoyuzhoufm.com',
-  'w3.org',
-] as const;
+// Client fetch v2: any public https DNS name may be fetched (no host allowlist), while IP
+// literals, single-label names, private/reserved suffixes, non-default ports, credentials,
+// and DNS answers pointing at private addresses are rejected on the initial URL and every
+// redirect hop. Mirrors notesploy-api/src/retrieval/client-fetch.ts and notesploy-extension.
+export const SOURCE_MAX_URL_LENGTH = 2048;
+const PRIVATE_NAME =
+  /(?:^|\.)(?:localhost|local|internal|lan|home|intranet|localdomain|test|invalid|onion|arpa)$/;
 
 export const SOURCE_FETCH_TIMEOUT_MS = 15_000;
 export const SOURCE_MAX_REDIRECTS = 5;
@@ -69,7 +69,20 @@ export interface SourceFetchDeps {
   maxPdfBytes?: number;
 }
 
-/** Returns the parsed URL when it is https and its host is on the allowlist (or a subdomain of one). */
+/** True for a public DNS hostname: not an IP literal, not single-label, not a private-use or reserved name. */
+export function isPublicHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (!host || host.endsWith('.') || !host.includes('.')) return false;
+  if (host.startsWith('[') || host.includes(':')) return false; // IPv6 literal
+  if (isIP(host) !== 0) return false;
+  if (/^[\d.]+$/.test(host) || /^0x[\da-f]+$/i.test(host)) return false; // IPv4 literal in any spelling
+  return !PRIVATE_NAME.test(host);
+}
+
+/**
+ * Returns the parsed URL when it is https, within the length limit, has no credentials,
+ * uses the default port, and names a public DNS host.
+ */
 export function parseAllowedSourceUrl(input: string): URL | null {
   let url: URL;
   try {
@@ -81,12 +94,10 @@ export function parseAllowedSourceUrl(input: string): URL | null {
   if (url.username !== '' || url.password !== '') return null;
   if (url.port !== '' && url.port !== '443') return null;
   const host = url.hostname.toLowerCase().replace(/\.$/, '');
-  const allowed = SOURCE_ALLOWED_HOSTS.some(
-    (domain) => host === domain || host.endsWith(`.${domain}`),
-  );
-  if (!allowed) return null;
+  if (!isPublicHostname(host)) return null;
   // Normalise a trailing-dot host so lookups, requests and finalUrl use the bare name.
   url.hostname = host;
+  if (url.href.length > SOURCE_MAX_URL_LENGTH) return null;
   return url;
 }
 
@@ -223,7 +234,7 @@ type HopResult =
   | { ok: true; url: URL }
   | { ok: false; error: 'NOT_ALLOWED' | 'NETWORK' };
 
-/** Allowlist plus DNS check for one URL. Run on the first request and on every redirect hop. */
+/** Public-URL rules plus DNS check for one URL. Run on the first request and on every redirect hop. */
 export async function checkSourceHop(
   input: string,
   lookup: SourceFetchDeps['lookup'],
@@ -232,8 +243,9 @@ export async function checkSourceHop(
   if (!url) return { ok: false, error: 'NOT_ALLOWED' };
 
   // Best-effort only: Chromium resolves the name again when it connects, so a DNS
-  // rebinding answer can differ from this one. The allowlist above is the real guard;
-  // this check just rejects obviously internal answers. IP pinning is deliberately not attempted.
+  // rebinding answer can differ from this one. The public-URL rules above and the
+  // cookie-less GET limit exposure; this check rejects obviously internal answers.
+  // IP pinning is deliberately not attempted.
   let addresses: LookupAddress[];
   try {
     addresses = await lookup(url.hostname);
@@ -307,7 +319,11 @@ async function readText(
   response: Response,
   signal: AbortSignal,
   maxCharacters: number,
-): Promise<string | 'TOO_LARGE'> {
+): Promise<string> {
+  if (maxCharacters <= 0) {
+    discardBody(response);
+    return '';
+  }
   if (!response.body) return '';
   const reader = response.body.getReader();
   const fromHeader = headerCharset(response.headers.get('content-type'));
@@ -320,7 +336,7 @@ async function readText(
 
   const feed = (bytes: Uint8Array): boolean => {
     text += decoder!.decode(bytes, { stream: true });
-    if (text.length > maxCharacters) {
+    if (text.length >= maxCharacters) {
       void reader.cancel().catch(() => undefined);
       return false;
     }
@@ -338,10 +354,10 @@ async function readText(
       const head = concatBytes(pending);
       pending = [];
       decoder = decoderFor(sniffMetaCharset(head));
-      if (!feed(head)) return 'TOO_LARGE';
+      if (!feed(head)) return text.slice(0, maxCharacters);
       continue;
     }
-    if (!feed(chunk.value)) return 'TOO_LARGE';
+    if (!feed(chunk.value)) return text.slice(0, maxCharacters);
   }
   if (!decoder) {
     const head = concatBytes(pending);
@@ -350,7 +366,7 @@ async function readText(
     text += decoder.decode(head, { stream: true });
   }
   text += decoder.decode();
-  return text.length > maxCharacters ? 'TOO_LARGE' : text;
+  return text.length > maxCharacters ? text.slice(0, maxCharacters) : text;
 }
 
 async function readBytes(
@@ -400,7 +416,7 @@ function looksLikePdf(bytes: Uint8Array): boolean {
 
 /**
  * Fetches a public page or PDF on behalf of the Notesploy web app. The request runs
- * without cookies, every redirect hop is re-checked (allowlist and DNS), and the whole
+ * without cookies, every redirect hop is re-checked (public-URL rules and DNS), and the whole
  * call is bounded by one timeout.
  */
 export async function fetchPublicSource(
@@ -496,7 +512,6 @@ async function fetchWithHops(
         signal,
         deps.maxHtmlCharacters ?? SOURCE_MAX_HTML_CHARACTERS,
       );
-      if (html === 'TOO_LARGE') return { ok: false, error: 'TOO_LARGE' };
       return { ok: true, kind: 'page', finalUrl, html };
     }
 

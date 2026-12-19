@@ -46,6 +46,9 @@ function makeDeps(
       'api.bilibili.com': [PUBLIC_IP],
       'w3.org': [PUBLIC_IP],
       'www.w3.org': [PUBLIC_IP],
+      'example.com': [PUBLIC_IP],
+      'www.facebook.com': [PUBLIC_IP],
+      'web.facebook.com': [PUBLIC_IP],
       'localhost.v2ex.com': ['127.0.0.1'],
       'mixed.v2ex.com': [PUBLIC_IP, '10.0.0.5'],
       'internal.v2ex.com': ['10.0.0.5'],
@@ -65,23 +68,43 @@ describe('parseAllowedSourceUrl', () => {
     'https://V2EX.com/t/1',
     'https://v2ex.com:443/t/1',
     'https://v2ex.com./t/1',
+    'https://example.com/',
+    'https://www.facebook.com/barackobama/posts/1',
+    'https://www.nytimes.com/2026/12/13/story.html',
   ])('accepts %s', (url) => {
     expect(parseAllowedSourceUrl(url)).not.toBeNull();
   });
 
   it.each([
     'http://v2ex.com/t/1',
-    'https://evilv2ex.com/t/1',
-    'https://v2ex.com.evil.com/t/1',
-    'https://notbilibili.com/',
-    'https://example.com/',
     'https://user:pass@v2ex.com/',
-    'https://w3.org.attacker.net/',
     'file:///C:/secret.txt',
     'javascript:alert(1)',
     'not a url',
     'https://v2ex.com:8443/t/1',
     'https://v2ex.com:80/t/1',
+    'https://v2ex.com../t/1',
+    'https://intranet/',
+    'https://localhost/',
+    'https://foo.localhost/',
+    'https://printer.local/',
+    'https://api.internal/',
+    'https://nas.lan/',
+    'https://box.home/',
+    'https://wiki.intranet/',
+    'https://host.localdomain/',
+    'https://app.test/',
+    'https://nope.invalid/',
+    'https://service.onion/',
+    'https://1.0.0.127.in-addr.arpa/',
+    'https://127.0.0.1/',
+    'https://93.184.216.34/',
+    'https://2130706433/',
+    'https://0x7f000001/',
+    'https://0x7f.0.0.1/',
+    'https://[::1]/',
+    'https://[2606:4700:4700::1111]/',
+    `https://example.com/${'a'.repeat(2048)}`,
   ])('rejects %s', (url) => {
     expect(parseAllowedSourceUrl(url)).toBeNull();
   });
@@ -259,10 +282,10 @@ describe('fetchPublicSource', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects a redirect to a non-allowlisted host', async () => {
+  it('rejects a redirect to a disallowed host', async () => {
     const fetch = vi
       .fn<(url: string, init: SourceFetchRequestInit) => Promise<Response>>()
-      .mockResolvedValueOnce(redirect('https://evilv2ex.com/'));
+      .mockResolvedValueOnce(redirect('https://router.local/'));
     expect(
       await fetchPublicSource('https://v2ex.com/t/1', 'page', makeDeps(fetch)),
     ).toEqual({ ok: false, error: 'NOT_ALLOWED' });
@@ -403,16 +426,31 @@ describe('fetchPublicSource', () => {
     });
   });
 
-  it('rejects a URL that is not allowlisted without fetching', async () => {
-    const fetch = vi.fn(async () => htmlResponse('x'));
+  it('fetches any public https page', async () => {
+    const fetch = vi.fn(async () => htmlResponse('<p>public</p>'));
     const result = await fetchPublicSource(
       'https://example.com/',
       'page',
       makeDeps(fetch),
     );
-    expect(result).toEqual({ ok: false, error: 'NOT_ALLOWED' });
-    expect(fetch).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      ok: true,
+      kind: 'page',
+      finalUrl: 'https://example.com/',
+      html: '<p>public</p>',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['https://router.local/', 'https://intranet/', 'https://127.0.0.1/'])(
+    'rejects %s without fetching',
+    async (url) => {
+      const fetch = vi.fn(async () => htmlResponse('x'));
+      const result = await fetchPublicSource(url, 'page', makeDeps(fetch));
+      expect(result).toEqual({ ok: false, error: 'NOT_ALLOWED' });
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
 
   it('rejects a host that resolves to a loopback or private address', async () => {
     const fetch = vi.fn(async () => htmlResponse('x'));
@@ -447,34 +485,36 @@ describe('fetchPublicSource', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it('follows an allowlisted redirect and returns the last URL fetched', async () => {
+  it('follows a redirect to another public host and returns the last URL fetched', async () => {
     const fetch = vi
       .fn<(url: string, init: SourceFetchRequestInit) => Promise<Response>>()
-      .mockResolvedValueOnce(redirect('https://www.v2ex.com/t/2', 301))
-      .mockResolvedValueOnce(htmlResponse('<p>topic</p>'));
+      .mockResolvedValueOnce(
+        redirect('https://web.facebook.com/barackobama/posts/1', 302),
+      )
+      .mockResolvedValueOnce(htmlResponse('<p>post</p>'));
     const result = await fetchPublicSource(
-      'https://v2ex.com/t/1',
+      'https://www.facebook.com/barackobama/posts/1',
       'page',
       makeDeps(fetch),
     );
     expect(result).toEqual({
       ok: true,
       kind: 'page',
-      finalUrl: 'https://www.v2ex.com/t/2',
-      html: '<p>topic</p>',
+      finalUrl: 'https://web.facebook.com/barackobama/posts/1',
+      html: '<p>post</p>',
     });
     expect(fetch.mock.calls.map((call) => call[0])).toEqual([
-      'https://v2ex.com/t/1',
-      'https://www.v2ex.com/t/2',
+      'https://www.facebook.com/barackobama/posts/1',
+      'https://web.facebook.com/barackobama/posts/1',
     ]);
   });
 
-  it('re-checks the allowlist on a redirect to another host', async () => {
+  it('re-checks public-URL rules on a redirect to an IP literal or local name', async () => {
     const fetch = vi
       .fn<(url: string, init: SourceFetchRequestInit) => Promise<Response>>()
-      .mockResolvedValueOnce(redirect('https://example.com/steal'));
+      .mockResolvedValueOnce(redirect('https://10.0.0.1/steal'));
     const result = await fetchPublicSource(
-      'https://v2ex.com/t/1',
+      'https://example.com/start',
       'page',
       makeDeps(fetch),
     );
@@ -520,12 +560,21 @@ describe('fetchPublicSource', () => {
     ).toEqual({ ok: false, error: 'HTTP_ERROR', status });
   });
 
-  it('returns TOO_LARGE when the page exceeds the character cap', async () => {
+  it('truncates the page at the character cap and cancels the stream', async () => {
     const chunk = new TextEncoder().encode('a'.repeat(1000));
+    let cancelled = false;
+    let sent = 0;
     const stream = new ReadableStream<Uint8Array>({
       pull(controller) {
-        for (let i = 0; i < 10; i += 1) controller.enqueue(chunk);
-        controller.close();
+        if (sent >= 10) {
+          controller.close();
+          return;
+        }
+        sent += 1;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
       },
     });
     const fetch = vi.fn(
@@ -536,11 +585,18 @@ describe('fetchPublicSource', () => {
         }),
     );
     const result = await fetchPublicSource(
-      'https://v2ex.com/',
+      'https://example.com/',
       'page',
       makeDeps(fetch, { maxHtmlCharacters: 5000 }),
     );
-    expect(result).toEqual({ ok: false, error: 'TOO_LARGE' });
+    expect(result).toEqual({
+      ok: true,
+      kind: 'page',
+      finalUrl: 'https://example.com/',
+      html: 'a'.repeat(5000),
+    });
+    expect(cancelled).toBe(true);
+    expect(sent).toBeLessThan(10);
   });
 
   it('returns TIMEOUT when the request never settles', async () => {
