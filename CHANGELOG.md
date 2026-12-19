@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.9.0-alpha.1 (alpha)
+
+First public alpha release of Notesploy Desktop. Builds are unsigned for now,
+so Windows and macOS may show a warning the first time you open the app.
+
 ### Added
 
 - Google and Apple sign-in in the browser now finishes in the desktop app. The
@@ -16,6 +21,10 @@
 - Links that open from the app now include plain `http://` addresses, in
   addition to `https://` and `mailto:`. Links with a username or password in
   them are still refused.
+- Quick capture now sanitizes only the prefix within the share limit, avoiding
+  redundant regex scans on very large clipboards.
+- Source fetching now checks the `%PDF` magic bytes while streaming when
+  `Content-Type` does not declare PDF, cancelling non-PDF responses early.
 
 ## 0.9.0 (beta)
 

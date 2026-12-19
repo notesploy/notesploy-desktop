@@ -104,7 +104,7 @@ const config: ForgeConfig = {
     // publishes it. Prereleases are not served to auto-updates.
     new PublisherGitHub({
       repository: { owner: 'notesploy', name: 'notesploy-desktop' },
-      prerelease: false,
+      prerelease: true,
       draft: true,
     }),
   ],
