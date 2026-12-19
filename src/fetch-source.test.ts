@@ -665,6 +665,78 @@ describe('fetchPublicSource', () => {
     ).toEqual({ ok: false, error: 'HTTP_ERROR', status: 200 });
   });
 
+  it('cancels a non-pdf-typed stream on the first chunk when it does not start with %PDF', async () => {
+    const chunk = new TextEncoder().encode('<html>not a pdf</html>');
+    let cancelled = false;
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent >= 10) {
+          controller.close();
+          return;
+        }
+        sent += 1;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const fetch = vi.fn(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+        }),
+    );
+    expect(
+      await fetchPublicSource('https://w3.org/a.pdf', 'pdf', makeDeps(fetch)),
+    ).toEqual({ ok: false, error: 'HTTP_ERROR', status: 200 });
+    expect(cancelled).toBe(true);
+    expect(sent).toBeLessThan(10);
+  });
+
+  it('accepts a non-pdf-typed response whose %PDF magic bytes are split across chunks', async () => {
+    const part1 = new TextEncoder().encode('%P');
+    const part2 = new TextEncoder().encode('DF-1.4\n%%EOF');
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(part1);
+        controller.enqueue(part2);
+        controller.close();
+      },
+    });
+    const fetch = vi.fn(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+        }),
+    );
+    const result = await fetchPublicSource(
+      'https://w3.org/a.pdf',
+      'pdf',
+      makeDeps(fetch),
+    );
+    expect(result.ok).toBe(true);
+    if (result.ok && result.kind === 'pdf') {
+      expect(new TextDecoder().decode(result.bytes)).toBe('%PDF-1.4\n%%EOF');
+    }
+  });
+
+  it('rejects a truncated non-pdf-typed response shorter than 4 bytes', async () => {
+    const fetch = vi.fn(
+      async () =>
+        new Response('%PD', {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+        }),
+    );
+    expect(
+      await fetchPublicSource('https://w3.org/a.pdf', 'pdf', makeDeps(fetch)),
+    ).toEqual({ ok: false, error: 'HTTP_ERROR', status: 200 });
+  });
+
   it('returns TOO_LARGE when a PDF exceeds the byte cap', async () => {
     const fetch = vi.fn(
       async () =>

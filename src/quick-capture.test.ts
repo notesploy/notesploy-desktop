@@ -147,6 +147,25 @@ describe('capTextForShare', () => {
   it('keeps whole surrogate pairs when they fit', () => {
     expect(capTextForShare('a\uD83D\uDE00')).toBe('a\uD83D\uDE00');
   });
+
+  it('caps very long inputs with surrogate pairs and lone surrogates cleanly', () => {
+    const withLone = `${'a'.repeat(5)} \uD800 ${'b'.repeat(20_000)}`;
+    const loneResult = capTextForShare(withLone);
+    expect(loneResult.startsWith('aaaaa \uFFFD bbb')).toBe(true);
+    // Two spaces (%20 = +2 each) and one \uFFFD (%EF%BF%BD = +8) consume 12 extra encoded chars.
+    expect(loneResult).toHaveLength(SHARE_VALUE_LIMIT - 12);
+    expect(encodeURIComponent(loneResult).length).toBe(SHARE_VALUE_LIMIT);
+
+    const danglingAtCap = `${'a'.repeat(SHARE_VALUE_LIMIT - 1)}\uD83D\uDE00${'z'.repeat(10_000)}`;
+    const capped = capTextForShare(danglingAtCap);
+    expect(capped).toHaveLength(SHARE_VALUE_LIMIT - 1);
+    expect(() => encodeURIComponent(capped)).not.toThrow();
+
+    const pairAtCap = `${'a'.repeat(SHARE_VALUE_LIMIT - 12)}\uD83D\uDE00${'z'.repeat(10_000)}`;
+    expect(capTextForShare(pairAtCap)).toBe(
+      `${'a'.repeat(SHARE_VALUE_LIMIT - 12)}\uD83D\uDE00`,
+    );
+  });
 });
 
 describe('registerQuickCaptureShortcut', () => {

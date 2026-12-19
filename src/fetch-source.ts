@@ -369,31 +369,52 @@ async function readText(
   return text.length > maxCharacters ? text.slice(0, maxCharacters) : text;
 }
 
+const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46] as const; // %PDF
+
 async function readBytes(
   response: Response,
   signal: AbortSignal,
   maxBytes: number,
-): Promise<Uint8Array | 'TOO_LARGE'> {
+  requirePdfMagic = false,
+): Promise<Uint8Array | 'TOO_LARGE' | 'NOT_PDF'> {
   const declared = Number(response.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > maxBytes) {
     discardBody(response);
     return 'TOO_LARGE';
   }
-  if (!response.body) return new Uint8Array(0);
+  if (!response.body) return requirePdfMagic ? 'NOT_PDF' : new Uint8Array(0);
 
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let magicChecked = !requirePdfMagic;
   for (;;) {
     const chunk = await untilAborted(reader.read(), signal);
     if (chunk.done) break;
-    total += chunk.value.byteLength;
+    const value = chunk.value;
+    if (!magicChecked) {
+      for (
+        let i = 0;
+        i < value.byteLength && total + i < PDF_MAGIC.length;
+        i += 1
+      ) {
+        if (value[i] !== PDF_MAGIC[total + i]) {
+          void reader.cancel().catch(() => undefined);
+          return 'NOT_PDF';
+        }
+      }
+      if (total + value.byteLength >= PDF_MAGIC.length) {
+        magicChecked = true;
+      }
+    }
+    total += value.byteLength;
     if (total > maxBytes) {
       void reader.cancel().catch(() => undefined);
       return 'TOO_LARGE';
     }
-    chunks.push(chunk.value);
+    chunks.push(value);
   }
+  if (!magicChecked) return 'NOT_PDF';
 
   const bytes = new Uint8Array(total);
   let offset = 0;
@@ -402,16 +423,6 @@ async function readBytes(
     offset += chunk.byteLength;
   }
   return bytes;
-}
-
-function looksLikePdf(bytes: Uint8Array): boolean {
-  return (
-    bytes.byteLength >= 4 &&
-    bytes[0] === 0x25 && // %
-    bytes[1] === 0x50 && // P
-    bytes[2] === 0x44 && // D
-    bytes[3] === 0x46 // F
-  );
 }
 
 /**
@@ -515,16 +526,17 @@ async function fetchWithHops(
       return { ok: true, kind: 'page', finalUrl, html };
     }
 
+    const isPdfType = (response.headers.get('content-type') ?? '')
+      .toLowerCase()
+      .includes('pdf');
     const bytes = await readBytes(
       response,
       signal,
       deps.maxPdfBytes ?? SOURCE_MAX_PDF_BYTES,
+      !isPdfType,
     );
     if (bytes === 'TOO_LARGE') return { ok: false, error: 'TOO_LARGE' };
-    const isPdfType = (response.headers.get('content-type') ?? '')
-      .toLowerCase()
-      .includes('pdf');
-    if (!isPdfType && !looksLikePdf(bytes)) {
+    if (bytes === 'NOT_PDF') {
       return { ok: false, error: 'HTTP_ERROR', status: response.status };
     }
     return {

@@ -42,12 +42,10 @@ function wellFormed(text: string): string {
   );
 }
 
-// Keeps the longest prefix whose encoded length fits SHARE_VALUE_LIMIT. The cut is made on a
-// code point boundary, so a surrogate pair or a multi-byte character is never split.
-export function capTextForShare(text: string): string {
+function capWellFormed(text: string): string {
   let capped = '';
   let encodedLength = 0;
-  for (const char of wellFormed(text)) {
+  for (const char of text) {
     const size = encodeURIComponent(char).length;
     if (encodedLength + size > SHARE_VALUE_LIMIT) break;
     capped += char;
@@ -56,21 +54,36 @@ export function capTextForShare(text: string): string {
   return capped;
 }
 
+// Keeps the longest prefix whose encoded length fits SHARE_VALUE_LIMIT. The cut is made on a
+// code point boundary, so a surrogate pair or a multi-byte character is never split.
+export function capTextForShare(text: string): string {
+  // Every code point encodes to at least one character, so keeping one extra UTF-16 code unit
+  // preserves any surrogate pair that starts within the limit without scanning the full input.
+  const prefix =
+    text.length > SHARE_VALUE_LIMIT + 1
+      ? text.slice(0, SHARE_VALUE_LIMIT + 1)
+      : text;
+  return capWellFormed(wellFormed(prefix));
+}
+
 export function buildQuickCaptureUrl(
   appOrigin: string,
   clipboardText: string,
 ): string {
   const base = new URL(SHARE_PATH, appOrigin);
-  const text = wellFormed(clipboardText.trim());
-  const link = singleHttpUrl(text);
-  if (link) {
-    base.search = `?url=${encodeURIComponent(link)}`;
+  const trimmed = clipboardText.trim();
+  if (trimmed.length === 0) return base.href;
+  if (trimmed.length <= SHARE_URL_LIMIT) {
+    const text = wellFormed(trimmed);
+    const link = singleHttpUrl(text);
+    if (link) {
+      base.search = `?url=${encodeURIComponent(link)}`;
+      return base.href;
+    }
+    base.search = `?text=${encodeURIComponent(capWellFormed(text))}`;
     return base.href;
   }
-  if (text.length > 0) {
-    base.search = `?text=${encodeURIComponent(capTextForShare(text))}`;
-    return base.href;
-  }
+  base.search = `?text=${encodeURIComponent(capTextForShare(trimmed))}`;
   return base.href;
 }
 
