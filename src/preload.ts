@@ -9,7 +9,7 @@ contextBridge.exposeInMainWorld('notesployDesktop', {
   isDesktop: true,
   platform: process.platform,
   // Fetches a blocked public page or PDF from this machine. The main process checks the
-  // sender, the allowlist and private addresses again; the arguments are checked here first.
+  // sender, public-URL rules and private addresses again; the arguments are checked here first.
   fetchPublicSource: (
     url: string,
     kind: SourceKind,
