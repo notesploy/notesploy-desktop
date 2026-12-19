@@ -70,6 +70,14 @@ interface PendingAttempt {
   expiresAt: number;
 }
 
+/** The exchange answered, but not with 200. The status is safe to log; the body is never read. */
+class ExchangeStatusError extends Error {
+  constructor(readonly status: number) {
+    super('exchange did not return 200');
+    this.name = 'ExchangeStatusError';
+  }
+}
+
 function base64url(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString('base64url');
 }
@@ -201,15 +209,21 @@ export function createBrowserSignIn(deps: BrowserSignInDeps): BrowserSignIn {
           },
         );
         if (response.status !== 200) {
-          throw new Error(`exchange returned HTTP ${response.status}`);
+          throw new ExchangeStatusError(response.status);
         }
         const session = parseSession(await response.json(), deps.now());
         await deps.setSessionCookie(
           sessionCookieFor(origin, session.token, session.expiresAt),
         );
       } catch (error) {
-        // Only the error type is logged: messages and values could carry the code or token.
-        const kind = error instanceof Error ? error.name : 'unknown error';
+        // Only the error type or the HTTP status is logged: messages and values could carry the
+        // code or token.
+        const kind =
+          error instanceof ExchangeStatusError
+            ? `HTTP ${error.status}`
+            : error instanceof Error
+              ? error.name
+              : 'unknown error';
         deps.log(`Desktop sign-in did not finish (${kind}).`);
         deps.loadApp(retryUrl);
         return;
