@@ -7,7 +7,8 @@ macOS. Linux packages are updated by installing a newer package.
 
 ## Runbook
 
-1. Make sure `main` is green and the changelog has an entry for the version.
+1. Run `npm run lint`, `npm run typecheck` and `npm test` on `main`. GitHub
+   does not run them. Make sure the changelog has an entry for the version.
 2. Bump `version` in `package.json` (for example `0.9.0` to `0.9.1`). Commit and
    merge the change to `main`.
 3. Create and push the tag. The tag must be `v` followed by the package
@@ -19,9 +20,8 @@ macOS. Linux packages are updated by installing a newer package.
    ```
 
 4. The CI `Release desktop` jobs run on Ubuntu, Windows, and macOS, one after
-   another. The first `checks` job lints, typechecks, and tests. The tag guard
-   stops the release if the tag and `package.json` disagree. Each job then runs
-   `npm run publish`, which adds the installers to a **draft** release.
+   another. No tests run first. The tag guard stops the release if the tag and
+   `package.json` disagree. Each job then runs `npm run publish`, which adds the installers to a **draft** release.
 5. Open the draft release on GitHub and check the assets:
    - `Notesploy-Setup.exe` and the Squirrel `RELEASES` and `.nupkg` files (Windows)
    - a `.zip` and a `.dmg` (macOS)
