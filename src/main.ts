@@ -560,7 +560,8 @@ function runDesktopApp() {
   let _tray: TrayLike | undefined;
 
   void app.whenReady().then(() => {
-    if (process.platform === 'win32') {
+    // A Microsoft Store install already has an id from its package.
+    if (process.platform === 'win32' && !process.windowsStore) {
       app.setAppUserModelId(WINDOWS_APP_USER_MODEL_ID);
     }
 
@@ -653,6 +654,7 @@ function runDesktopApp() {
 
     startAutoUpdates({
       isPackaged: app.isPackaged,
+      isStoreInstall: process.windowsStore === true,
       platform: process.platform,
       updateElectronApp,
       updateSourceType: UpdateSourceType.ElectronPublicUpdateService,

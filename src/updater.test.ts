@@ -19,6 +19,7 @@ function options(
 ): StartAutoUpdatesOptions & { updateElectronApp: ReturnType<typeof vi.fn> } {
   return {
     isPackaged: true,
+    isStoreInstall: false,
     platform: 'win32',
     updateElectronApp: vi.fn(() => ({ stopUpdates: vi.fn() })),
     updateSourceType: PUBLIC_SERVICE,
@@ -32,6 +33,12 @@ function options(
 describe('startAutoUpdates', () => {
   it('does not check for updates in development runs', () => {
     const opts = options({ isPackaged: false });
+    expect(startAutoUpdates(opts)).toBe(false);
+    expect(opts.updateElectronApp).not.toHaveBeenCalled();
+  });
+
+  it('leaves Microsoft Store installs to the Store', () => {
+    const opts = options({ isStoreInstall: true });
     expect(startAutoUpdates(opts)).toBe(false);
     expect(opts.updateElectronApp).not.toHaveBeenCalled();
   });

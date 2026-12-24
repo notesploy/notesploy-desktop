@@ -58,8 +58,9 @@ publish` uploads them to a draft GitHub Release and is meant for CI. See
 - Windows and macOS builds check `https://update.electronjs.org` once an hour
   and ask before restarting to apply an update. Linux `.deb` and `.rpm`
   packages are updated by installing a newer package.
-- Builds are unsigned during the beta. macOS auto-updates work once the app is
-  signed and notarized.
+- Installers on GitHub are unsigned during the beta. The Microsoft Store package
+  is signed by Microsoft and updated by the Store; see [RELEASE.md](RELEASE.md).
+  macOS auto-updates work once the app is signed and notarized.
 
 ## Preload API
 

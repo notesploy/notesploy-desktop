@@ -6,10 +6,13 @@ import { MakerZIP } from '@electron-forge/maker-zip';
 import { MakerDMG } from '@electron-forge/maker-dmg';
 import { MakerDeb } from '@electron-forge/maker-deb';
 import { MakerRpm } from '@electron-forge/maker-rpm';
+import { MakerMSIX } from '@electron-forge/maker-msix';
 import { PublisherGitHub } from '@electron-forge/publisher-github';
 import { VitePlugin } from '@electron-forge/plugin-vite';
 import { FusesPlugin } from '@electron-forge/plugin-fuses';
 import { FuseV1Options, FuseVersion } from '@electron/fuses';
+import packageJson from './package.json' with { type: 'json' };
+import { readStoreIdentity, writeStoreManifest } from './store-package.mts';
 
 const iconsDirectory = fileURLToPath(
   new URL('./assets/icons', import.meta.url),
@@ -30,10 +33,12 @@ const appleApiKey = process.env.APPLE_API_KEY;
 const appleApiKeyId = process.env.APPLE_API_KEY_ID;
 const appleApiIssuer = process.env.APPLE_API_ISSUER;
 
+// A failed signature stops the build. The packager's default is to warn and ship
+// the app unsigned.
 const macSigning =
   appleId && applePassword && appleTeamId
     ? {
-        osxSign: {},
+        osxSign: { continueOnError: false },
         osxNotarize: {
           appleId,
           appleIdPassword: applePassword,
@@ -42,7 +47,7 @@ const macSigning =
       }
     : appleApiKey && appleApiKeyId && appleApiIssuer
       ? {
-          osxSign: {},
+          osxSign: { continueOnError: false },
           osxNotarize: {
             tool: 'notarytool' as const,
             appleApiKey,
@@ -57,6 +62,33 @@ const macSigning =
 const windowsSigning = process.env.WINDOWS_SIGN_PARAMS
   ? { signWithParams: process.env.WINDOWS_SIGN_PARAMS }
   : {};
+
+// The Microsoft Store package. Microsoft signs it after certification, so it leaves
+// here unsigned and is never attached to a GitHub release. Built only when the
+// Partner Center identity is set.
+const storeIdentity = readStoreIdentity(process.env);
+const storeMakers = storeIdentity
+  ? [
+      new MakerMSIX((architecture) => ({
+        appManifest: writeStoreManifest({
+          templatePath: fileURLToPath(
+            new URL('./assets/store/AppxManifest.xml', import.meta.url),
+          ),
+          outputDirectory: fileURLToPath(
+            new URL(`./out/store/${architecture}`, import.meta.url),
+          ),
+          identity: storeIdentity,
+          version: packageJson.version,
+          architecture,
+        }),
+        packageAssets: fileURLToPath(
+          new URL('./assets/store/images', import.meta.url),
+        ),
+        windowsKitVersion: '10.0.26100.0',
+        sign: false,
+      })),
+    ]
+  : [];
 
 const linuxOptions = {
   bin: 'Notesploy',
@@ -93,6 +125,7 @@ const config: ForgeConfig = {
       iconUrl: windowsIconUrl,
       ...windowsSigning,
     }),
+    ...storeMakers,
     // ZIP is the macOS update payload that update.electronjs.org serves.
     new MakerZIP({}, ['darwin']),
     new MakerDMG({ icon: `${appIcon}.icns`, format: 'ULFO' }, ['darwin']),
