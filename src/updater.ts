@@ -23,6 +23,7 @@ export interface UpdaterLogger {
 
 export interface StartAutoUpdatesOptions {
   isPackaged: boolean;
+  isStoreInstall: boolean;
   platform: NodeJS.Platform;
   updateElectronApp: (options: IUpdateElectronAppOptions) => unknown;
   updateSourceType: UpdateSourceType.ElectronPublicUpdateService;
@@ -30,9 +31,12 @@ export interface StartAutoUpdatesOptions {
 }
 
 // Starts periodic update checks for packaged Windows and macOS builds. Returns
-// whether checks were started. Development runs and Linux packages never check.
+// whether checks were started. Development runs, Microsoft Store installs and Linux
+// packages never check.
 export function startAutoUpdates(options: StartAutoUpdatesOptions): boolean {
   if (!options.isPackaged) return false;
+  // The Microsoft Store updates its own installs.
+  if (options.isStoreInstall) return false;
   if (!UPDATE_PLATFORMS.includes(options.platform)) {
     options.log.info(`Auto-updates are off on ${options.platform}.`);
     return false;

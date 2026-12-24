@@ -43,8 +43,10 @@ changing the visibility.
 
 ## Code signing
 
-Builds are unsigned until the steps below are completed. CI and forge read the
-secrets listed here, and an empty value keeps the build unsigned.
+Installers on GitHub are unsigned until the steps below are completed. CI and
+forge read the secrets listed here, and an empty value keeps the build unsigned.
+Signed git commits or tags do not change this: Windows and macOS only check the
+signature inside the app.
 
 ### macOS (Apple notarization)
 
@@ -69,16 +71,49 @@ Auto-updates on macOS only work once the app is signed and notarized.
 Until this is done, macOS builds open with a Gatekeeper warning and auto-updates
 do not apply. Windows and Linux are not affected by this step.
 
-### Windows (Azure Trusted Signing, TODO)
+### Windows (Microsoft Store, free)
 
-Windows builds are unsigned, so SmartScreen may warn users. The Squirrel maker
-reads `WINDOWS_SIGN_PARAMS` and passes it to signtool. Set this secret to the
-signtool parameter string for Azure Trusted Signing (or another certificate),
-then add the signing dependency to the release job. This is not required for
-the beta.
+Microsoft signs Store packages itself, so this build needs no certificate and
+shows no SmartScreen warning. Azure Artifact Signing (formerly Trusted Signing)
+is not offered in our region.
 
-TODO: finish the Azure Trusted Signing setup, document the account and
-certificate profile here, and add the signing step to the release job.
+One-time setup:
+
+1. Open a **Company** account at storedeveloper.microsoft.com. It is free. The
+   Store requires a company account for apps that take payments, and an
+   individual account cannot be changed into one later.
+2. Reserve the name Notesploy in Partner Center.
+3. Copy the three values from **Product management > Product identity** into
+   repository variables (they are public, not secrets):
+
+   | Partner Center                          | Variable                       |
+   | --------------------------------------- | ------------------------------ |
+   | Package/Identity/Name                   | `STORE_IDENTITY_NAME`          |
+   | Package/Identity/Publisher              | `STORE_PUBLISHER`              |
+   | Package/Properties/PublisherDisplayName | `STORE_PUBLISHER_DISPLAY_NAME` |
+
+For each Store release:
+
+1. Raise `version` in `package.json`. The Store refuses a major version of 0, so
+   the package gets the major version plus one: `0.9.1` is sent as `1.9.1.0`.
+   Prerelease labels are dropped, so `0.9.1-alpha.1` and `0.9.1` are the same
+   version to the Store.
+2. Run the Release workflow on `main` with **Package release artifacts** ticked,
+   or set the three variables on a Windows computer and run
+   `npm run make:store`.
+3. Upload the `.msix` from `msix/x64` to Partner Center. It is unsigned on
+   purpose and does not install outside the Store.
+
+The Store updates its own installs, so the app turns off its GitHub update check
+there.
+
+### Windows installer from GitHub
+
+`Notesploy-Setup.exe` stays unsigned, so SmartScreen may warn. To sign it, buy a
+code signing certificate and set the secret `WINDOWS_SIGN_PARAMS` to its signtool
+parameters, for example `/sha1 <thumbprint> /fd sha256 /tr <timestamp URL> /td sha256`.
+The release job must load the certificate first. A failed signature stops the
+build.
 
 ## Local packaging
 
