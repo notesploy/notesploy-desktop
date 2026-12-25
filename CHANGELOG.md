@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.9.0-alpha.2 (alpha)
+
+Notesploy opens right away and keeps working without a connection. Builds are
+still unsigned, so Windows and macOS may show a warning the first time you open
+the app.
+
 ### Added
 
 - Notesploy works without a connection. Your recent notes, collections and images

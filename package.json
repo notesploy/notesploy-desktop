@@ -1,7 +1,7 @@
 {
   "name": "notesploy-desktop",
   "productName": "Notesploy",
-  "version": "0.9.0-alpha.1",
+  "version": "0.9.0-alpha.2",
   "private": true,
   "description": "Notesploy desktop app",
   "keywords": [],
