@@ -8,6 +8,7 @@ export interface TrayMenuCallbacks {
   onOpen(): void;
   onQuickCapture(): void;
   onOpenLibrary(): void;
+  onOfflineCopy(): void;
   onQuit(): void;
 }
 
@@ -30,9 +31,28 @@ export function buildTrayMenuTemplate(
       click: options.onQuickCapture,
     },
     { label: 'Library', click: options.onOpenLibrary },
+    { label: 'Offline copy…', click: options.onOfflineCopy },
     { type: 'separator' },
     { label: 'Quit Notesploy', click: options.onQuit },
   ];
+}
+
+export interface TrayStatus {
+  offline: boolean;
+  // Changes made on this computer that have not reached the server yet.
+  waiting: number;
+}
+
+// Tooltip for the tray icon, for example 'Notesploy (offline, 2 changes waiting)'.
+export function trayTooltip({ offline, waiting }: TrayStatus): string {
+  const parts: string[] = [];
+  if (offline) parts.push('offline');
+  if (waiting > 0) {
+    parts.push(`${waiting} ${waiting === 1 ? 'change' : 'changes'} waiting`);
+  }
+  return parts.length > 0
+    ? `${TRAY_TOOLTIP} (${parts.join(', ')})`
+    : TRAY_TOOLTIP;
 }
 
 export interface NativeImageLike {
@@ -80,6 +100,7 @@ export function createTray<I extends NativeImageLike>(
         onOpen: options.onOpen,
         onQuickCapture: options.onQuickCapture,
         onOpenLibrary: options.onOpenLibrary,
+        onOfflineCopy: options.onOfflineCopy,
         onQuit: options.onQuit,
         quickCaptureAccelerator: options.quickCaptureAccelerator,
       }),

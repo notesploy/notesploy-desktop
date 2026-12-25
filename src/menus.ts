@@ -10,7 +10,11 @@ export interface AppMenuOptions {
   appName: string;
   onPrint: () => void;
   onQuickCapture: () => void;
+  onOfflineCopy: () => void;
   onOpenSettings: () => void;
+  onBack: () => void;
+  onForward: () => void;
+  onFind: () => void;
   onOpenLink: (url: string) => void;
   onCheckForUpdates?: () => void;
 }
@@ -43,7 +47,23 @@ function tidy(
 function fileItems(options: AppMenuOptions): MenuItemConstructorOptions[] {
   return [
     { label: 'Quick capture…', click: () => options.onQuickCapture() },
+    {
+      label: 'Offline copy…',
+      accelerator: 'CmdOrCtrl+Shift+O',
+      click: () => options.onOfflineCopy(),
+    },
     { type: 'separator' },
+    // macOS keeps Settings in the app menu, which Windows and Linux do not have.
+    ...(options.platform === 'darwin'
+      ? []
+      : [
+          {
+            label: 'Settings…',
+            accelerator: 'CmdOrCtrl+,',
+            click: () => options.onOpenSettings(),
+          },
+          { type: 'separator' as const },
+        ]),
     { role: 'close' },
     {
       label: 'Print…',
@@ -53,15 +73,53 @@ function fileItems(options: AppMenuOptions): MenuItemConstructorOptions[] {
   ];
 }
 
+// More keys for the same zoom actions: '+' typed with Shift, and the number pad. An item has
+// room for one accelerator, so these are hidden copies.
+const EXTRA_ZOOM_ITEMS = (
+  [
+    ['zoomIn', 'CmdOrCtrl+Plus'],
+    ['zoomIn', 'CmdOrCtrl+numadd'],
+    ['zoomOut', 'CmdOrCtrl+numsub'],
+    ['resetZoom', 'CmdOrCtrl+num0'],
+  ] as const
+).map(
+  ([role, accelerator]): MenuItemConstructorOptions => ({
+    role,
+    accelerator,
+    visible: false,
+    acceleratorWorksWhenHidden: true,
+  }),
+);
+
 function viewItems(options: AppMenuOptions): MenuItemConstructorOptions[] {
+  const isMac = options.platform === 'darwin';
   return [
+    {
+      label: 'Back',
+      // Option+Left moves the text cursor on macOS, so the keys differ there.
+      accelerator: isMac ? 'Cmd+[' : 'Alt+Left',
+      click: () => options.onBack(),
+    },
+    {
+      label: 'Forward',
+      accelerator: isMac ? 'Cmd+]' : 'Alt+Right',
+      click: () => options.onForward(),
+    },
+    { type: 'separator' },
     { role: 'reload' },
     { role: 'forceReload' },
     ...(options.isPackaged ? [] : [{ role: 'toggleDevTools' as const }]),
     { type: 'separator' },
+    {
+      label: 'Find in page…',
+      accelerator: 'CmdOrCtrl+F',
+      click: () => options.onFind(),
+    },
+    { type: 'separator' },
     { role: 'resetZoom', accelerator: 'CmdOrCtrl+0' },
     { role: 'zoomIn', accelerator: 'CmdOrCtrl+=' },
     { role: 'zoomOut', accelerator: 'CmdOrCtrl+-' },
+    ...EXTRA_ZOOM_ITEMS,
     { type: 'separator' },
     { role: 'togglefullscreen' },
   ];
@@ -159,6 +217,9 @@ function editItems(params: ContextMenuParams): MenuItemConstructorOptions[] {
   const flags = params.editFlags;
   if (params.isEditable) {
     return [
+      { role: 'undo', enabled: flags.canUndo },
+      { role: 'redo', enabled: flags.canRedo },
+      { type: 'separator' },
       { role: 'cut', enabled: flags.canCut },
       { role: 'copy', enabled: flags.canCopy },
       { role: 'paste', enabled: flags.canPaste },

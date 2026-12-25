@@ -81,6 +81,31 @@ describe('createBackgroundLifecycle', () => {
     expect(win.hide).not.toHaveBeenCalled();
   });
 
+  it('hides the window again after a quit is cancelled', () => {
+    const { app } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({ platform: 'win32', app });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    lifecycle.markQuitting();
+    lifecycle.cancelQuit();
+    expect(lifecycle.isQuitting()).toBe(false);
+    const event = close();
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(win.hide).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets a second quit through after the first was cancelled', () => {
+    const { app } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({ platform: 'win32', app });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    lifecycle.markQuitting();
+    lifecycle.cancelQuit();
+    lifecycle.markQuitting();
+    expect(close().preventDefault).not.toHaveBeenCalled();
+    expect(win.hide).not.toHaveBeenCalled();
+  });
+
   it('hides a close that arrives before the updater signals quit', () => {
     const { app } = fakeApp();
     const lifecycle = createBackgroundLifecycle({ platform: 'win32', app });
