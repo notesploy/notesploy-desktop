@@ -2,7 +2,8 @@
 
 Notesploy Desktop is an Electron shell for the live Notesploy web app at
 https://app.notesploy.com. It adds a native window, menus, a tray icon, quick
-capture, deep links, downloads, and automatic updates around the web app.
+capture, deep links, downloads, and automatic updates around the web app, and it
+keeps working when the connection does not.
 
 ## Features
 
@@ -13,8 +14,17 @@ capture, deep links, downloads, and automatic updates around the web app.
 - Right-click menu with open link, copy link, copy image, spelling suggestions,
   and add to dictionary. Inspect element is available in development builds.
 - Print from the File menu (`CmdOrCtrl+P`).
-- Offline screen with automatic retries when the app cannot be reached, and
-  recovery when the page stops responding.
+- Opens from a copy on this computer, on the page it was left on, and reads the
+  latest data right after. See [Working offline](#working-offline).
+- Reading, editing and quick capture without a connection. Changes are sent when
+  Notesploy can be reached again.
+- Offline screen with automatic retries when there is no copy to show, and a
+  reload of the current page after a crash.
+- Back and forward (keyboard, mouse buttons on Windows and Linux, and swipe on
+  macOS), find in page (`CmdOrCtrl+F`), Settings (`CmdOrCtrl+,`), and zoom with
+  Ctrl and the wheel on Windows and Linux.
+- Links to your own notes and pages open in the app instead of the browser.
+- A question before leaving a page with text that is not saved yet.
 - Tray icon. Closing the window hides it and Notesploy keeps running. Quit from
   the tray menu (Windows and Linux) or the Notesploy menu (macOS) to close it. The tray menu opens the app,
   saves the copied link, and opens Library.
@@ -26,6 +36,43 @@ capture, deep links, downloads, and automatic updates around the web app.
 - Downloads with a Save As dialog that starts in Downloads, and a notification
   when the download completes.
 - Automatic updates on Windows and macOS from GitHub Releases.
+
+## Working offline
+
+After sign-in, the shell keeps an encrypted copy of the account in the user data
+folder: the web app's own files, the main pages, the 200 newest notes, up to 60
+older notes opened on this computer, and their images. It is brought up to date
+about every ten minutes (every hour while the window is hidden), when the window
+gets the focus, and after changes.
+
+- **Online**, the page talks to Notesploy directly. The copy is only used for the
+  moment the app opens.
+- **When a request fails**, the shell answers the page from the copy instead
+  (`session.protocol.handle` under the app's own origin) until Notesploy itself
+  answers again. A small note at the top of the window says so. A request that is
+  only slow is not enough: the shell first asks Notesploy whether it is there.
+- **Note edits and captures** made meanwhile go to an outbox on disk and are sent
+  in order later. An edit never replaces a version it was not based on: if the
+  note changed somewhere else, both versions are kept and the user decides. A save
+  the server refuses for its revision goes there too, because only the outbox can
+  tell the user's own last save from somebody else's.
+  Captures carry an idempotency key, so they are saved once.
+- **A note that is open in the editor** stays on the version the editor shows
+  when the page reads a newer one from somebody else (`open-notes.ts`). Its next
+  save then leads to the same question instead of replacing that version unseen.
+- **Other changes** (tags, pins, collections, settings) need a connection. The
+  page says so and stays as it is.
+- **Offline copy…** in the tray menu, on macOS also in the File menu
+  (`CmdOrCtrl+Shift+O`), shows what is kept, updates it, or turns it off and
+  deletes it.
+
+What is not in the copy: older notes that were not opened here, search, Ask,
+audio and video, and flashcard reviews.
+
+The code is in `src/offline/`. `offline-mode.ts` ties the parts together and is
+the place to start reading. The copy depends on how the web app loads its data
+(React Router's single-fetch format). If that changes, the shell stores nothing it
+does not understand and the app works as it does without a copy.
 
 ## Development
 
@@ -96,9 +143,18 @@ minutes. The main process also checks the sender origin. It returns
 the pending sign-in. The PKCE verifier and the session token stay in the main
 process and are never sent to the page.
 
-The preload also reports the page's light or dark theme to the main process so
-the caption buttons stay legible. That channel is internal to the preload and is
-not exposed to the page. No other IPC, Node API, or Electron module is exposed.
+The preload also does three things that need no change in the web app:
+
+- It reports the page's light or dark theme, so the caption buttons and the next
+  window match, and whether the network is up.
+- It wraps `window.fetch` for the page's own data requests. A request that fails
+  because of the connection is made once more after the shell has switched to the
+  offline copy. Requests to other sites and uploads are left alone.
+- It shows the web app's notifications (`showNotification`), which Electron does
+  not do for service workers.
+
+Their channels are internal to the preload, and the main process checks the
+sender of every message. No other IPC, Node API, or Electron module is exposed.
 
 ## Security model
 
@@ -127,8 +183,19 @@ not exposed to the page. No other IPC, Node API, or Electron module is exposed.
   the running copy only.
 - The default session grants only clipboard-sanitized-write, notifications, and
   fullscreen permissions, and only to the app origin.
-- The window state file and tray hint live in the user data folder and are read
-  and written by the main process only.
+- The offline copy and the outbox are encrypted with AES-256-GCM. Their keys are
+  protected by the operating system (`safeStorage`). Where it offers no real
+  protection, as on Linux without a keyring, nothing is stored.
+- The offline copy belongs to one account. It is deleted on sign-out and when
+  another account signs in, and is not shown when the server has not confirmed
+  the account for 30 days. Changes that were not sent yet stay encrypted, and are
+  only shown to and sent for the account that made them.
+- If the operating system can no longer open the key of the outbox at two starts in
+  a row, its folder is renamed, not deleted, and the user is told where it is.
+- The offline copy answers only requests that Notesploy's own pages make to the
+  app origin. The session cookie itself is never stored in it, only a hash.
+- The window state, last page (its path only), theme and tray hint live in the
+  user data folder and are read and written by the main process only.
 - Clipboard text is read in the main process for quick capture and sent to the
   app only as a share URL or text in the app origin.
 - Auto-updates run in the main process only. The renderer cannot start or

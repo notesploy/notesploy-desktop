@@ -157,6 +157,12 @@ const config: ForgeConfig = {
           config: 'vite.preload.config.mts',
           target: 'preload',
         },
+        {
+          // Written next to main.cjs as find-bar-preload.cjs, after its file name.
+          entry: 'src/find-bar-preload.ts',
+          config: 'vite.preload.config.mts',
+          target: 'preload',
+        },
       ],
       renderer: [],
     }),

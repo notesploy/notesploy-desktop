@@ -64,6 +64,12 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions) {
     quitting = true;
   }
 
+  // Called when a started quit does not go through: the user chose to stay, or the page refused
+  // to unload. The app keeps running, so the next close hides the window again.
+  function cancelQuit(): void {
+    quitting = false;
+  }
+
   // Closing the window hides it instead, unless the app is really quitting.
   function attach(window: LifecycleWindow): void {
     current = window;
@@ -104,6 +110,7 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions) {
 
   return {
     markQuitting,
+    cancelQuit,
     attach,
     attachUpdater,
     show: showWindow,

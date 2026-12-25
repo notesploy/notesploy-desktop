@@ -18,7 +18,11 @@ function appOptions(
     appName: 'Notesploy',
     onPrint: vi.fn(),
     onQuickCapture: vi.fn(),
+    onOfflineCopy: vi.fn(),
     onOpenSettings: vi.fn(),
+    onBack: vi.fn(),
+    onForward: vi.fn(),
+    onFind: vi.fn(),
     onOpenLink: vi.fn(),
     ...overrides,
   };
@@ -169,9 +173,59 @@ describe('buildAppMenuTemplate on macOS', () => {
     ).toBe('CmdOrCtrl+0');
   });
 
-  it('has no Find item until an in-app find bar exists', () => {
-    const template = buildAppMenuTemplate(appOptions());
-    expect(find(template, { label: 'Find…' })).toBeUndefined();
+  it('opens the find bar from the View menu with Cmd+F', () => {
+    const options = appOptions();
+    const view = find(buildAppMenuTemplate(options), { label: 'View' }) as Item;
+    const item = find(view.submenu as Item[], { label: 'Find in page…' });
+    expect(item?.accelerator).toBe('CmdOrCtrl+F');
+    press(item);
+    expect(options.onFind).toHaveBeenCalledTimes(1);
+  });
+
+  it('goes back and forward with the Mac bracket keys', () => {
+    const options = appOptions();
+    const template = buildAppMenuTemplate(options);
+    const back = find(template, { label: 'Back' });
+    const forward = find(template, { label: 'Forward' });
+    expect(back?.accelerator).toBe('Cmd+[');
+    expect(forward?.accelerator).toBe('Cmd+]');
+    press(back);
+    expect(options.onBack).toHaveBeenCalledTimes(1);
+    expect(options.onForward).not.toHaveBeenCalled();
+    press(forward);
+    expect(options.onForward).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps Settings out of the File menu, where the app menu has it', () => {
+    const file = find(buildAppMenuTemplate(appOptions()), {
+      label: 'File',
+    }) as Item;
+    expect(
+      find(file.submenu as Item[], { label: 'Settings…' }),
+    ).toBeUndefined();
+  });
+
+  it('adds hidden zoom keys for Shift and the number pad after the visible ones', () => {
+    const view = find(buildAppMenuTemplate(appOptions()), {
+      label: 'View',
+    }) as Item;
+    const zoom = (view.submenu as Item[]).filter((item) =>
+      ['zoomIn', 'zoomOut', 'resetZoom'].includes(item.role ?? ''),
+    );
+    expect(
+      zoom.map((item) => [item.role, item.accelerator, item.visible !== false]),
+    ).toEqual([
+      ['resetZoom', 'CmdOrCtrl+0', true],
+      ['zoomIn', 'CmdOrCtrl+=', true],
+      ['zoomOut', 'CmdOrCtrl+-', true],
+      ['zoomIn', 'CmdOrCtrl+Plus', false],
+      ['zoomIn', 'CmdOrCtrl+numadd', false],
+      ['zoomOut', 'CmdOrCtrl+numsub', false],
+      ['resetZoom', 'CmdOrCtrl+num0', false],
+    ]);
+    for (const item of zoom.slice(3)) {
+      expect(item.acceleratorWorksWhenHidden).toBe(true);
+    }
   });
 
   it('hides toggleDevTools in packaged builds and shows it in development', () => {
@@ -203,6 +257,25 @@ describe('buildAppMenuTemplate on Windows and Linux', () => {
     },
   );
 
+  it.each(['win32', 'linux'] as const)(
+    'opens Settings from the File menu with Ctrl+, on %s',
+    (platform) => {
+      const options = appOptions({ platform });
+      const settings = find(buildAppMenuTemplate(options), {
+        label: 'Settings…',
+      });
+      expect(settings?.accelerator).toBe('CmdOrCtrl+,');
+      press(settings);
+      expect(options.onOpenSettings).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('goes back and forward with Alt and the arrow keys', () => {
+    const template = buildAppMenuTemplate(appOptions({ platform: 'win32' }));
+    expect(find(template, { label: 'Back' })?.accelerator).toBe('Alt+Left');
+    expect(find(template, { label: 'Forward' })?.accelerator).toBe('Alt+Right');
+  });
+
   it('still drives Print, quick capture and zoom accelerators', () => {
     const options = appOptions({ platform: 'win32', isPackaged: false });
     const template = buildAppMenuTemplate(options);
@@ -223,6 +296,32 @@ describe('buildAppMenuTemplate on Windows and Linux', () => {
     );
     expect(find(template, { role: 'toggleDevTools' })).toBeUndefined();
   });
+});
+
+describe('buildAppMenuTemplate on every platform', () => {
+  it.each(['darwin', 'win32', 'linux'] as const)(
+    'offers the offline copy and gives quick capture no menu key on %s',
+    (platform) => {
+      const options = appOptions({ platform });
+      const template = buildAppMenuTemplate(options);
+      press(find(template, { label: 'Offline copy…' }));
+      expect(options.onOfflineCopy).toHaveBeenCalledTimes(1);
+      // The global shortcut already covers it.
+      const capture = find(template, { label: 'Quick capture…' });
+      expect(capture?.accelerator).toBeUndefined();
+    },
+  );
+
+  it.each(['darwin', 'win32', 'linux'] as const)(
+    'uses each accelerator once on %s',
+    (platform) => {
+      const template = buildAppMenuTemplate(appOptions({ platform }));
+      const keys = template
+        .flatMap((menu) => (menu.submenu as Item[] | undefined) ?? [])
+        .flatMap((item) => item.accelerator ?? []);
+      expect(new Set(keys).size).toBe(keys.length);
+    },
+  );
 });
 
 describe('buildContextMenuTemplate', () => {
@@ -302,12 +401,35 @@ describe('buildContextMenuTemplate', () => {
     expect(find(items, { role: 'selectAll' })?.enabled).toBe(true);
   });
 
+  it('starts with undo and redo in editable fields, based on editFlags', () => {
+    const items = buildContextMenuTemplate(
+      params({
+        isEditable: true,
+        editFlags: { ...NO_EDIT_FLAGS, canUndo: true },
+      }),
+      contextOptions(),
+    );
+    expect(labels(items)).toEqual([
+      'undo',
+      'redo',
+      'separator',
+      'cut',
+      'copy',
+      'paste',
+      'selectAll',
+    ]);
+    expect(find(items, { role: 'undo' })?.enabled).toBe(true);
+    expect(find(items, { role: 'redo' })?.enabled).toBe(false);
+  });
+
   it('offers only copy and select all on read-only content, based on editFlags', () => {
     const items = buildContextMenuTemplate(
       params({ editFlags: { ...NO_EDIT_FLAGS, canCopy: true } }),
       contextOptions(),
     );
     expect(find(items, { role: 'copy' })).toBeDefined();
+    expect(find(items, { role: 'undo' })).toBeUndefined();
+    expect(find(items, { role: 'redo' })).toBeUndefined();
     expect(find(items, { role: 'cut' })).toBeUndefined();
     expect(find(items, { role: 'paste' })).toBeUndefined();
     expect(find(items, { role: 'selectAll' })).toBeUndefined();

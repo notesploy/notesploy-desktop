@@ -3,6 +3,7 @@ import {
   buildTrayMenuTemplate,
   createTray,
   TRAY_TOOLTIP,
+  trayTooltip,
   type NativeImageLike,
   type TrayLike,
   type TrayMenuCallbacks,
@@ -13,6 +14,7 @@ function callbacks(): TrayMenuCallbacks {
     onOpen: vi.fn(),
     onQuickCapture: vi.fn(),
     onOpenLibrary: vi.fn(),
+    onOfflineCopy: vi.fn(),
     onQuit: vi.fn(),
   };
 }
@@ -28,10 +30,11 @@ describe('buildTrayMenuTemplate', () => {
       'Open Notesploy',
       'Save copied link',
       'Library',
+      'Offline copy…',
       'sep',
       'Quit Notesploy',
     ]);
-    expect(items[3]).toEqual({ type: 'separator' });
+    expect(items[4]).toEqual({ type: 'separator' });
   });
 
   it('shows the quick capture accelerator on the save item only', () => {
@@ -61,7 +64,19 @@ describe('buildTrayMenuTemplate', () => {
     expect(cb.onOpen).toHaveBeenCalledTimes(1);
     expect(cb.onQuickCapture).toHaveBeenCalledTimes(1);
     expect(cb.onOpenLibrary).toHaveBeenCalledTimes(1);
+    expect(cb.onOfflineCopy).toHaveBeenCalledTimes(1);
     expect(cb.onQuit).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('trayTooltip', () => {
+  it.each([
+    [false, 0, 'Notesploy'],
+    [true, 0, 'Notesploy (offline)'],
+    [true, 2, 'Notesploy (offline, 2 changes waiting)'],
+    [false, 1, 'Notesploy (1 change waiting)'],
+  ])('with offline %s and %i waiting is %s', (offline, waiting, expected) => {
+    expect(trayTooltip({ offline, waiting })).toBe(expected);
   });
 });
 

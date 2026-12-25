@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+### Added
+
+- Notesploy works without a connection. Your recent notes, collections and images
+  are kept in an encrypted copy on this computer. You can read and edit notes and
+  use quick capture offline, and changes are sent when you are back online.
+- If a note you edited offline was also changed somewhere else, Notesploy keeps
+  both versions and asks which one to use.
+- **Offline copy…** in the tray menu (on macOS also in the File menu), or
+  Ctrl/Cmd+Shift+O, shows what is kept, updates it, or turns it off.
+- Find in page, back and forward, and zoom with Ctrl and the mouse wheel.
+
+### Changed
+
+- The app opens right away from the copy on this computer, on the page you left.
+- Links to save something open in the quick capture window, which also works
+  offline.
+- Links to your own notes, Settings and deep links open inside the running app
+  instead of the browser or a full reload.
+- Notesploy asks before you leave a page with text that is not saved yet.
+
+### Fixed
+
+- Text typed while the connection dropped is no longer lost.
+- A note that is changed on another device while it is open here is no longer
+  replaced by the next edit. Notesploy asks which version to use.
+- An error page from a proxy or a firewall no longer takes the place of the app.
+- Quitting with unsaved text no longer does nothing without saying why.
+- "Your notes are ready" notifications now appear.
+- The offline screen could replace a working page after 30 seconds.
+- Windows no longer start as a white rectangle in the dark theme.
+
 ## 0.9.0-alpha.1 (alpha)
 
 First public alpha release of Notesploy Desktop. Builds are unsigned for now,
