@@ -1,0 +1,370 @@
+// What the preload adds to Notesploy's own pages: a second try for requests that fail when the
+// connection drops, and system notifications. The channels are shared with main.ts.
+
+import type { OpenNote } from './offline/open-notes';
+
+export const CONNECTION_LOST_CHANNEL = 'notesploy:connection-lost';
+export const NETWORK_CHANNEL = 'notesploy:network';
+export const NOTE_SAVED_CHANNEL = 'notesploy:note-saved';
+export const SAVE_REFUSED_CHANNEL = 'notesploy:save-refused';
+export const KEEP_OPEN_NOTES_CHANNEL = 'notesploy:keep-open-notes';
+export const NOTIFICATION_CHANNEL = 'notesploy:notification';
+export const OFFLINE_STATUS_CHANNEL = 'notesploy:offline-status';
+export const REVIEW_CHANGES_CHANNEL = 'notesploy:review-changes';
+
+export interface SavedNote {
+  /** Where the save was posted to. */
+  pathname: string;
+  noteId: string;
+  text: string;
+  revision: number;
+}
+
+export interface PageBridge {
+  /**
+   * A request got no answer from Notesploy. Resolves true when the same request will now be
+   * answered on this computer. In doubt, the shell first finds out whether it is only this one.
+   */
+  requestFailed(inDoubt: boolean): Promise<boolean>;
+  /** The note has moved on. Resolves true when the same save will now be kept on this computer. */
+  saveRefused(): Promise<boolean>;
+  noteSaved(saved: SavedNote): void;
+  /**
+   * Page data has arrived while these notes are open in the editor. Resolves to the data to use
+   * instead, if any of them has a newer version that the user has not seen (open-notes.ts).
+   */
+  keepOpenNotes(page: string, notes: OpenNote[]): Promise<string | undefined>;
+  notify(title: string, body: string): void;
+}
+
+/**
+ * Runs inside the page, before its own scripts. It is sent there as text, so it must not use
+ * anything from outside its own body.
+ *
+ * A request that fails when the connection drops would replace the whole page with an error, and
+ * with it any text being typed. So the failure is reported first and the request made once more:
+ * by then the shell answers it from the offline copy, or keeps the change to send it later. The
+ * headers are explained in responder.ts.
+ */
+export function installPageBridge(bridge: PageBridge): void {
+  const READ_TIMEOUT_MS = 6_000;
+  const SAVE_TIMEOUT_MS = 15_000;
+  const TRIED_HEADER = 'x-notesploy-tried';
+  const KEPT_HEADER = 'x-notesploy-kept';
+  const NOTE_PAGE = /\/(?:t|threads)\/[^/]+\.data$/;
+  const OPEN_EDITOR = '.rich-note-editor-content[contenteditable="true"]';
+  const TEXTS_REMEMBERED = 5;
+  // The editor saves when it closes, and only then does the page read the note again.
+  const CLOSING_MS = 5_000;
+  const LEAVING_MS = 1_000;
+  const nativeFetch = window.fetch.bind(window);
+  // For each note, the hashes of the last texts this page has sent, with the revision they were
+  // based on. The page can be behind its own saves: one without an answer may still arrive, and a
+  // newer revision may not have reached the page yet. The shell must then know that the text on
+  // the server is the user's own. On a later revision that is over: the same text again is then
+  // somebody's change.
+  const sent = new Map<string, { hash: string; revision: number }[]>();
+  // What this page has last saved of each note. `keptAt` is set while only this computer has it.
+  const saved = new Map<
+    string,
+    { text: string; revision: number; keptAt?: number }
+  >();
+  let leaving = false;
+  window.addEventListener('beforeunload', (event) => {
+    // Not when our own scripts only ask the editor whether everything is saved.
+    if (event.isTrusted) leaving = true;
+  });
+
+  async function hash(text: string): Promise<string> {
+    const bytes = new TextEncoder().encode(text);
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, '0'),
+    ).join('');
+  }
+
+  interface Repeatable {
+    isData: boolean;
+    /** The data of a note's page. */
+    isNotePage?: boolean;
+    /** A note edit or a capture: whatever goes wrong, the text must not be lost. */
+    isSave: boolean;
+    timeout: number;
+    signal: AbortSignal | null | undefined;
+    send(tried?: string): Promise<Response>;
+    /** What this saves, if it is a note edit. */
+    note?: SavedNote;
+    /** Earlier texts of that note, as TRIED_HEADER lists them. */
+    earlier?: string;
+  }
+
+  // The page passes an address with options, or a finished Request. Undefined for anything that is
+  // not a data request of the page, or cannot be sent twice, such as an upload.
+  async function repeatable(
+    input: RequestInfo | URL,
+    init?: RequestInit,
+  ): Promise<Repeatable | undefined> {
+    const request = input instanceof Request ? input : undefined;
+    const url = new URL(request?.url ?? String(input), window.location.href);
+    if (url.origin !== window.location.origin) return undefined;
+    // The router asks for its routes the way it asks for a page's data.
+    const isData =
+      url.pathname.endsWith('.data') || url.pathname === '/__manifest';
+    if (!isData && !/^\/(?:api|resources)\//.test(url.pathname)) {
+      return undefined;
+    }
+
+    const method = (init?.method ?? request?.method ?? 'GET').toUpperCase();
+    const signal = init?.signal ?? request?.signal;
+    // A Request can be used once, so every try gets its own.
+    const send = (tried?: string) => {
+      const again = request ? request.clone() : input;
+      if (tried === undefined) return nativeFetch(again, init);
+      const headers = new Headers(init?.headers ?? request?.headers);
+      headers.set(TRIED_HEADER, tried);
+      return nativeFetch(again, { ...init, headers });
+    };
+    if (method === 'GET') {
+      const timeout = isData ? READ_TIMEOUT_MS : 0;
+      const isNotePage = NOTE_PAGE.test(url.pathname);
+      return { isData, isNotePage, isSave: false, timeout, signal, send };
+    }
+    if (method !== 'POST' || !isData) return undefined;
+
+    let form: URLSearchParams;
+    if (init?.body instanceof URLSearchParams) {
+      form = init.body;
+    } else if (
+      request &&
+      !init?.body &&
+      request.headers
+        .get('content-type')
+        ?.startsWith('application/x-www-form-urlencoded')
+    ) {
+      form = new URLSearchParams(await request.clone().text());
+    } else {
+      return undefined;
+    }
+    const noteId = form.get('noteId');
+    const intent = form.get('intent');
+    if (intent !== 'note' || !noteId) {
+      return { isData, isSave: intent === 'capture', timeout: 0, signal, send };
+    }
+    const text = form.get('text') ?? '';
+    const revision = Number(form.get('expectedRevision'));
+    // Not available on a plain http address, which only a development run can have.
+    const own = crypto.subtle ? await hash(text) : '';
+    const before = (sent.get(noteId) ?? []).filter((one) => one.hash !== own);
+    const all = own ? [...before, { hash: own, revision }] : before;
+    sent.set(noteId, all.slice(-TEXTS_REMEMBERED));
+    return {
+      isData,
+      isSave: true,
+      // Only a note edit is safe to send again while the first try may still arrive.
+      timeout: SAVE_TIMEOUT_MS,
+      signal,
+      send,
+      note: {
+        pathname: url.pathname,
+        noteId,
+        text,
+        revision: revision + 1,
+      },
+      earlier: before
+        .filter((one) => one.revision === revision)
+        .map((one) => one.hash)
+        .join(','),
+    };
+  }
+
+  /** The version of a note that its editor began with, or that this page has saved since. */
+  function shownNote(noteId: string) {
+    let shown: { text: string; revision: number } | undefined =
+      saved.get(noteId);
+    const { __reactRouterDataRouter: router } = window as {
+      __reactRouterDataRouter?: { state?: { loaderData?: object } };
+    };
+    for (const page of Object.values(router?.state?.loaderData ?? {})) {
+      const notes: unknown = page?.thread?.notes;
+      if (!Array.isArray(notes)) continue;
+      const read = notes.find((note) => note?.id === noteId);
+      if (typeof read?.text !== 'string') continue;
+      if (!shown || read.revision > shown.revision) shown = read;
+    }
+    return shown;
+  }
+
+  function openNotes(): OpenNote[] {
+    const ids = new Set<string | null | undefined>();
+    const editor = document.querySelector(OPEN_EDITOR);
+    ids.add(editor?.closest('[data-note-id]')?.getAttribute('data-note-id'));
+    for (const [noteId, note] of saved) {
+      if (note.keptAt === undefined) continue;
+      if (Date.now() - note.keptAt < CLOSING_MS) ids.add(noteId);
+      // Once is enough. After that the page may show what the server has.
+      note.keptAt = undefined;
+    }
+    const open: OpenNote[] = [];
+    for (const noteId of ids) {
+      const shown = noteId && shownNote(noteId);
+      if (!noteId || !shown) continue;
+      const { text, revision } = shown;
+      const own = (sent.get(noteId) ?? [])
+        .filter((one) => one.revision === revision)
+        .map((one) => one.hash);
+      open.push({ noteId, text, revision, own });
+    }
+    return open;
+  }
+
+  /** Keeps an open editor on the revision it shows. Asked when the data is here, not before. */
+  async function keepOpen(response: Response): Promise<Response> {
+    if (response.status !== 200) return response;
+    try {
+      const page = await response.clone().text();
+      const notes = openNotes();
+      if (notes.length === 0) return response;
+      const kept = await bridge.keepOpenNotes(page, notes);
+      if (kept === undefined) return response;
+      return new Response(kept, { status: 200, headers: response.headers });
+    } catch {
+      return response;
+    }
+  }
+
+  interface Outcome {
+    response?: Response;
+    failure?: TypeError;
+  }
+
+  /** Neither a response nor a failure means that the time is up. */
+  async function outcomeOf(
+    request: Promise<Response>,
+    timeout: number,
+  ): Promise<Outcome> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const answer = request.then(
+      (response) => ({ response }),
+      (error) => {
+        // Aborted requests are not TypeErrors, and nobody waits for them.
+        if (!(error instanceof TypeError)) throw error;
+        return { failure: error };
+      },
+    );
+    if (timeout === 0) return answer;
+    const late = new Promise<Outcome>((resolve) => {
+      timer = setTimeout(() => resolve({}), timeout);
+    });
+    return Promise.race([answer, late]).finally(() => clearTimeout(timer));
+  }
+
+  // React Router marks its own answers. A server error without the mark comes from something in
+  // between, which means that Notesploy itself was not reached. For a save, so does a refusal.
+  function isAnswer(kind: Repeatable, response: Response): boolean {
+    return (
+      !kind.isData ||
+      response.headers.has('x-remix-response') ||
+      response.status < (kind.isSave ? 400 : 500)
+    );
+  }
+
+  window.fetch = async function fetch(input, init) {
+    const kind = await repeatable(input, init);
+    if (!kind) return nativeFetch(input, init);
+    const response = await answerFor(kind);
+    if (kind.isNotePage) return keepOpen(response);
+    // Any other success is a way to the sign-in page.
+    if (!kind.note || response.status !== 200) return response;
+    const { noteId, text, revision } = kind.note;
+    if (response.headers.has(KEPT_HEADER)) {
+      saved.set(noteId, { text, revision: revision - 1, keptAt: Date.now() });
+    } else {
+      saved.set(noteId, { text, revision });
+      bridge.noteSaved(kind.note);
+    }
+    return response;
+  };
+
+  async function answerFor(kind: Repeatable): Promise<Response> {
+    const { send, signal, note, earlier } = kind;
+    const failed = (inDoubt: boolean) =>
+      bridge.requestFailed(inDoubt).catch(() => false);
+    const first = send(earlier || undefined);
+    let outcome = await outcomeOf(first, kind.timeout);
+    if (!outcome.response && !outcome.failure && !kind.isSave) {
+      // Slow, or never coming. If only this page is slow, it gets all the time it needs.
+      const arrived = first.then(
+        () => false,
+        () => false,
+      );
+      if (await Promise.race([failed(true), arrived])) {
+        first.catch(() => {});
+        return send(earlier ?? '');
+      }
+      outcome = await outcomeOf(first, 0);
+    }
+
+    const { response, failure } = outcome;
+    if (response && isAnswer(kind, response)) {
+      if (
+        note &&
+        response.status === 409 &&
+        (await bridge.saveRefused().catch(() => false))
+      ) {
+        return send(earlier ?? '');
+      }
+      return response;
+    }
+    if (signal?.aborted) return first;
+    if (leaving) {
+      // The browser ends the requests of a page that is being left. That says nothing about the
+      // connection, and the page is gone before this wait is over, unless the user stays.
+      await new Promise((resolve) => setTimeout(resolve, LEAVING_MS));
+      leaving = false;
+    }
+    // An error page in place of one page's data may be that page's own fault.
+    if (await failed(response !== undefined && !kind.isSave)) {
+      // The slow first try may still fail later. Its result no longer matters.
+      first.catch(() => {});
+      return send(earlier ?? '');
+    }
+    if (failure !== undefined) throw failure;
+    return response ?? first;
+  }
+
+  // Electron has no notifications from service workers, which is what the web app uses.
+  const registration = window.ServiceWorkerRegistration?.prototype;
+  if (registration) {
+    registration.showNotification = function showNotification(title, options) {
+      bridge.notify(String(title), String(options?.body ?? ''));
+      return Promise.resolve();
+    };
+  }
+}
+
+/** Checks what the page says it has saved. */
+export function parseSavedNote(value: unknown): SavedNote | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const { pathname, noteId, text, revision } = value as Record<string, unknown>;
+  if (typeof pathname !== 'string' || typeof noteId !== 'string') {
+    return undefined;
+  }
+  if (typeof text !== 'string' || !Number.isInteger(revision)) return undefined;
+  return { pathname, noteId, text, revision: revision as number };
+}
+
+export interface NotificationRequest {
+  title: string;
+  body: string;
+}
+
+/** Checks a notification from the page and keeps it to a sensible length. */
+export function parseNotification(
+  value: unknown,
+): NotificationRequest | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const { title, body } = value as { title?: unknown; body?: unknown };
+  if (typeof title !== 'string' || typeof body !== 'string') return undefined;
+  if (title.trim() === '') return undefined;
+  return { title: title.slice(0, 100), body: body.slice(0, 300) };
+}
