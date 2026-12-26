@@ -2,62 +2,120 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   buildTrayMenuTemplate,
   createTray,
+  setTrayMenu,
   TRAY_TOOLTIP,
   trayTooltip,
   type NativeImageLike,
   type TrayLike,
-  type TrayMenuCallbacks,
+  type TrayMenuItem,
+  type TrayMenuOptions,
 } from './tray';
 
-function callbacks(): TrayMenuCallbacks {
+const DEFAULT_KEYS = 'CommandOrControl+Alt+Shift+N';
+
+function menu(overrides: Partial<TrayMenuOptions> = {}): TrayMenuOptions {
   return {
+    platform: 'win32',
+    shortcut: DEFAULT_KEYS,
+    shortcutWorks: true,
     onOpen: vi.fn(),
     onQuickCapture: vi.fn(),
     onOpenLibrary: vi.fn(),
     onOfflineCopy: vi.fn(),
+    onChooseShortcut: vi.fn(),
+    onGetNewVersion: vi.fn(),
     onQuit: vi.fn(),
+    ...overrides,
   };
+}
+
+const labelsOf = (items: TrayMenuItem[]) =>
+  items.map((item) => ('label' in item ? item.label : 'sep'));
+
+function submenuOf(items: TrayMenuItem[]) {
+  const item = items.find((candidate) => 'submenu' in candidate);
+  if (!item || !('submenu' in item)) throw new Error('There is no submenu.');
+  return item;
 }
 
 describe('buildTrayMenuTemplate', () => {
   it('lists the menu items in order with a separator before Quit', () => {
-    const items = buildTrayMenuTemplate({
-      ...callbacks(),
-      quickCaptureAccelerator: 'CommandOrControl+Alt+Shift+N',
-    });
-    const labels = items.map((item) => ('label' in item ? item.label : 'sep'));
-    expect(labels).toEqual([
+    const items = buildTrayMenuTemplate(menu());
+    expect(labelsOf(items)).toEqual([
       'Open Notesploy',
       'Save copied link',
       'Library',
       'Offline copy…',
+      'Quick capture shortcut',
       'sep',
       'Quit Notesploy',
     ]);
-    expect(items[4]).toEqual({ type: 'separator' });
+    expect(items[5]).toEqual({ type: 'separator' });
   });
 
   it('shows the quick capture accelerator on the save item only', () => {
-    const items = buildTrayMenuTemplate({
-      ...callbacks(),
-      quickCaptureAccelerator: 'CommandOrControl+Alt+Shift+N',
-    });
+    const items = buildTrayMenuTemplate(menu());
     const withAccelerator = items.filter(
       (item) => 'accelerator' in item && item.accelerator,
     );
     expect(withAccelerator).toHaveLength(1);
     expect(withAccelerator[0]).toMatchObject({
       label: 'Save copied link',
-      accelerator: 'CommandOrControl+Alt+Shift+N',
+      accelerator: DEFAULT_KEYS,
     });
   });
 
+  it.each([{ shortcut: 'off' }, { shortcutWorks: false }])(
+    'shows no accelerator with %o',
+    (overrides) => {
+      const items = buildTrayMenuTemplate(menu(overrides));
+      expect(items.some((item) => 'accelerator' in item)).toBe(false);
+    },
+  );
+
+  it('offers the shortcuts, with the current one marked', () => {
+    const options = menu({ shortcut: 'CommandOrControl+Shift+Space' });
+    const { submenu } = submenuOf(buildTrayMenuTemplate(options));
+    expect(labelsOf(submenu)).toEqual([
+      'Ctrl+Alt+Shift+N',
+      'Ctrl+Alt+Shift+S',
+      'Ctrl+Shift+Space',
+      'Ctrl+Shift+F9',
+      'Off',
+    ]);
+    expect(submenu.map((item) => 'checked' in item && item.checked)).toEqual([
+      false,
+      false,
+      true,
+      false,
+      false,
+    ]);
+    const last = submenu[4];
+    if ('click' in last) last.click();
+    expect(options.onChooseShortcut).toHaveBeenCalledExactlyOnceWith('off');
+  });
+
+  it('says when the shortcut does not work', () => {
+    const items = buildTrayMenuTemplate(menu({ shortcutWorks: false }));
+    expect(submenuOf(items).label).toBe('Quick capture shortcut (not working)');
+  });
+
+  it('puts a new version first', () => {
+    const options = menu({ newVersion: '0.9.0-alpha.4' });
+    const items = buildTrayMenuTemplate(options);
+    expect(labelsOf(items).slice(0, 3)).toEqual([
+      'Get version 0.9.0-alpha.4…',
+      'sep',
+      'Open Notesploy',
+    ]);
+    const [first] = items;
+    if ('click' in first) first.click();
+    expect(options.onGetNewVersion).toHaveBeenCalledTimes(1);
+  });
+
   it('wires each item to its callback', () => {
-    const cb = callbacks();
-    const items = buildTrayMenuTemplate({
-      ...cb,
-      quickCaptureAccelerator: 'CommandOrControl+Alt+Shift+N',
-    });
+    const cb = menu();
+    const items = buildTrayMenuTemplate(cb);
     for (const item of items) {
       if ('click' in item) item.click();
     }
@@ -91,7 +149,7 @@ function fakeImage(): NativeImageLike & {
   return image as NativeImageLike & typeof image;
 }
 
-function fakeTrayDeps(platform: string) {
+function fakeTrayDeps(platform: NodeJS.Platform) {
   const loaded = fakeImage();
   const nativeImage = {
     createFromPath: vi.fn(() => loaded),
@@ -118,9 +176,7 @@ function fakeTrayDeps(platform: string) {
       Menu,
       nativeImage,
       iconPath: '/icons/notesploy.png',
-      platform,
-      quickCaptureAccelerator: 'CommandOrControl+Alt+Shift+N',
-      ...callbacks(),
+      menu: menu({ platform }),
     },
   };
 }
@@ -138,6 +194,18 @@ describe('createTray', () => {
     );
   });
 
+  it('can be given a new menu later', () => {
+    const deps = fakeTrayDeps('win32');
+    const tray = createTray(deps.options);
+    setTrayMenu(tray, deps.Menu, menu({ newVersion: '1.0.0' }));
+    expect(deps.trayInstance.setContextMenu).toHaveBeenCalledTimes(2);
+    expect(deps.Menu.buildFromTemplate).toHaveBeenLastCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ label: 'Get version 1.0.0…' }),
+      ]),
+    );
+  });
+
   it('uses the icon file as-is on Windows and Linux', () => {
     const deps = fakeTrayDeps('linux');
     createTray(deps.options);
@@ -149,12 +217,12 @@ describe('createTray', () => {
   });
 
   it('opens the app on click on Windows and Linux', () => {
-    for (const platform of ['win32', 'linux']) {
+    for (const platform of ['win32', 'linux'] as const) {
       const deps = fakeTrayDeps(platform);
       createTray(deps.options);
       expect(deps.trayInstance.on).toHaveBeenCalledWith(
         'click',
-        deps.options.onOpen,
+        deps.options.menu.onOpen,
       );
     }
   });

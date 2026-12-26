@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- Notesploy tells you once when there is a new version to install by hand, such
+  as the next alpha, and keeps a link to it in the tray menu.
+- **Quick capture shortcut** in the tray menu: choose other keys, or turn the
+  shortcut off.
+
+### Fixed
+
+- When another app already uses the quick capture shortcut, Notesploy now says so.
+
 ## 0.9.0-alpha.3 (alpha)
 
 The offline copy is ready sooner. Builds are still unsigned, so Windows and macOS

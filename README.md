@@ -30,12 +30,15 @@ keeps working when the connection does not.
   saves the copied link, and opens Library.
 - Quick capture with `CommandOrControl+Alt+Shift+N`. It opens a small quick capture window with the
   link or text on the clipboard. The same action is in the File menu and tray.
+  The tray menu has other keys to choose from, or turns the shortcut off, and
+  Notesploy says so when another app already uses it.
 - Deep links with the `notesploy-desktop://` scheme. `notesploy-desktop://open`
   opens an in-app page. `notesploy-desktop://auth` completes Google and Apple
   sign-in that started in the app (see Preload API).
 - Downloads with a Save As dialog that starts in Downloads, and a notification
   when the download completes.
-- Automatic updates on Windows and macOS from GitHub Releases.
+- Automatic updates on Windows and macOS from GitHub Releases, and a notice of
+  new versions that have to be installed by hand.
 
 ## Working offline
 
@@ -105,6 +108,12 @@ publish` uploads them to a draft GitHub Release and is meant for CI. See
 - Windows and macOS builds check `https://update.electronjs.org` once an hour
   and ask before restarting to apply an update. Linux `.deb` and `.rpm`
   packages are updated by installing a newer package.
+- Auto-updates leave out prereleases. For those, and for every new version on
+  macOS and Linux, the app shows one notification and an item in the tray menu
+  that opens the release page. It asks `https://api.github.com` for the public
+  list of releases 30 seconds after the start and then every six hours. Someone
+  on a finished version is not told about prereleases. The code is in
+  `src/update-notice.ts`. Once macOS builds are signed, take macOS out of it.
 - Installers on GitHub are unsigned during the beta. The Microsoft Store package
   is signed by Microsoft and updated by the Store; see [RELEASE.md](RELEASE.md).
   macOS auto-updates work once the app is signed and notarized.
@@ -194,13 +203,15 @@ sender of every message. No other IPC, Node API, or Electron module is exposed.
   a row, its folder is renamed, not deleted, and the user is told where it is.
 - The offline copy answers only requests that Notesploy's own pages make to the
   app origin. The session cookie itself is never stored in it, only a hash.
-- The window state, last page (its path only), theme and tray hint live in the
-  user data folder and are read and written by the main process only.
+- The window state, last page (its path only), theme, tray hint, quick capture
+  shortcut and last announced version live in the user data folder and are read
+  and written by the main process only.
 - Clipboard text is read in the main process for quick capture and sent to the
   app only as a share URL or text in the app origin.
 - Auto-updates run in the main process only. The renderer cannot start or
-  control them. Update checks connect to `update.electronjs.org` and GitHub
-  Releases only.
+  control them. Update checks connect to `update.electronjs.org`, GitHub
+  Releases and `api.github.com` only, without cookies or account data. What
+  GitHub answers never decides which address the app opens.
 - DevTools are off by default and disabled in packaged builds.
 - Packaged builds keep ASAR integrity checks, ASAR-only loading, and cookie
   encryption enabled. The fuses disable RunAsNode, Node environment and CLI
