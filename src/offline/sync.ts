@@ -37,7 +37,8 @@ export const NOTES_KEPT = 200;
 const NOTES_PER_REQUEST = 50;
 const LIBRARY_PAGES = 10;
 const COLLECTIONS_KEPT = 40;
-const AT_ONCE = 3;
+// Nearly all of a first sync is waiting for answers, so this decides how long it takes.
+const AT_ONCE = 12;
 const LARGEST_IMAGE = 8 * 1024 * 1024;
 export const LARGEST_COPY = 500 * 1024 * 1024;
 const PAGES_FRESH_MS = 60 * 60_000;
