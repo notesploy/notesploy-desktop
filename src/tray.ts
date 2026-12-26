@@ -1,3 +1,9 @@
+import {
+  SHORTCUT_CHOICES,
+  SHORTCUT_OFF,
+  shortcutLabel,
+} from './shortcut-setting';
+
 // Electron-free tray builders. createTray takes the Electron classes as parameters so the
 // menu and icon rules can be unit-tested without Electron.
 
@@ -9,29 +15,61 @@ export interface TrayMenuCallbacks {
   onQuickCapture(): void;
   onOpenLibrary(): void;
   onOfflineCopy(): void;
+  onChooseShortcut(choice: string): void;
+  onGetNewVersion(): void;
   onQuit(): void;
 }
 
 export interface TrayMenuOptions extends TrayMenuCallbacks {
-  quickCaptureAccelerator: string;
+  platform: NodeJS.Platform;
+  /** One of SHORTCUT_CHOICES. */
+  shortcut: string;
+  /** False when another app has these keys. */
+  shortcutWorks: boolean;
+  /** A version that has to be installed by hand, if there is one. */
+  newVersion?: string;
 }
 
 export type TrayMenuItem =
   | { type: 'separator' }
-  | { label: string; accelerator?: string; click: () => void };
+  | { label: string; accelerator?: string; click: () => void }
+  | { label: string; type: 'radio'; checked: boolean; click: () => void }
+  | { label: string; submenu: TrayMenuItem[] };
 
 export function buildTrayMenuTemplate(
   options: TrayMenuOptions,
 ): TrayMenuItem[] {
+  const { platform, shortcut, shortcutWorks, newVersion } = options;
+  const hasShortcut = shortcutWorks && shortcut !== SHORTCUT_OFF;
   return [
+    ...(newVersion === undefined
+      ? []
+      : ([
+          {
+            label: `Get version ${newVersion}…`,
+            click: options.onGetNewVersion,
+          },
+          { type: 'separator' },
+        ] satisfies TrayMenuItem[])),
     { label: 'Open Notesploy', click: options.onOpen },
     {
       label: 'Save copied link',
-      accelerator: options.quickCaptureAccelerator,
+      ...(hasShortcut ? { accelerator: shortcut } : {}),
       click: options.onQuickCapture,
     },
     { label: 'Library', click: options.onOpenLibrary },
     { label: 'Offline copy…', click: options.onOfflineCopy },
+    {
+      label: shortcutWorks
+        ? 'Quick capture shortcut'
+        : 'Quick capture shortcut (not working)',
+      submenu: SHORTCUT_CHOICES.map((choice) => ({
+        label: shortcutLabel(choice, platform),
+        type: 'radio' as const,
+        checked: choice === shortcut,
+        click: () => options.onChooseShortcut(choice),
+      })),
+    },
     { type: 'separator' },
     { label: 'Quit Notesploy', click: options.onQuit },
   ];
@@ -66,21 +104,31 @@ export interface TrayLike {
   on(event: 'click', listener: () => void): unknown;
 }
 
-export interface TrayFactoryOptions<
-  I extends NativeImageLike,
-> extends TrayMenuCallbacks {
+export interface MenuFactory {
+  buildFromTemplate(template: TrayMenuItem[]): unknown;
+}
+
+export interface TrayFactoryOptions<I extends NativeImageLike> {
   Tray: new (image: I) => TrayLike;
-  Menu: { buildFromTemplate(template: TrayMenuItem[]): unknown };
+  Menu: MenuFactory;
   nativeImage: { createFromPath(path: string): I };
   iconPath: string;
-  platform: string;
-  quickCaptureAccelerator: string;
+  menu: TrayMenuOptions;
+}
+
+/** Shows the menu as it should be now. A menu cannot be changed once it is built. */
+export function setTrayMenu(
+  tray: TrayLike,
+  Menu: MenuFactory,
+  menu: TrayMenuOptions,
+): void {
+  tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenuTemplate(menu)));
 }
 
 export function createTray<I extends NativeImageLike>(
   options: TrayFactoryOptions<I>,
 ): TrayLike {
-  const isMac = options.platform === 'darwin';
+  const isMac = options.menu.platform === 'darwin';
   let image = options.nativeImage.createFromPath(options.iconPath);
   if (isMac) {
     // macOS menu bar icons must be small monochrome templates; the PNG is resized here.
@@ -94,19 +142,8 @@ export function createTray<I extends NativeImageLike>(
 
   const tray = new options.Tray(image);
   tray.setToolTip(TRAY_TOOLTIP);
-  tray.setContextMenu(
-    options.Menu.buildFromTemplate(
-      buildTrayMenuTemplate({
-        onOpen: options.onOpen,
-        onQuickCapture: options.onQuickCapture,
-        onOpenLibrary: options.onOpenLibrary,
-        onOfflineCopy: options.onOfflineCopy,
-        onQuit: options.onQuit,
-        quickCaptureAccelerator: options.quickCaptureAccelerator,
-      }),
-    ),
-  );
+  setTrayMenu(tray, options.Menu, options.menu);
   // On macOS a click opens the context menu; elsewhere a click brings the window back.
-  if (!isMac) tray.on('click', options.onOpen);
+  if (!isMac) tray.on('click', options.menu.onOpen);
   return tray;
 }

@@ -93,12 +93,7 @@ import {
   refreshScript,
   runInPage,
 } from './page-scripts';
-import {
-  buildQuickCaptureUrl,
-  QUICK_CAPTURE_ACCELERATOR,
-  registerQuickCaptureShortcut,
-  SHARE_PATH,
-} from './quick-capture';
+import { buildQuickCaptureUrl, SHARE_PATH } from './quick-capture';
 import {
   guardFrameNavigation,
   isAllowedConsentRedirect,
@@ -106,7 +101,23 @@ import {
   isSafeExternalUrl,
 } from './security';
 import { createSignInRetryTarget } from './retry-target';
-import { createTray, trayTooltip, type TrayLike } from './tray';
+import {
+  createShortcutSetting,
+  shortcutLabel,
+  type ShortcutSetting,
+} from './shortcut-setting';
+import {
+  createTray,
+  setTrayMenu,
+  trayTooltip,
+  type TrayLike,
+  type TrayMenuOptions,
+} from './tray';
+import {
+  RELEASES_URL,
+  startUpdateNotice,
+  type NewVersion,
+} from './update-notice';
 import { startAutoUpdates } from './updater';
 import {
   applyMaximized,
@@ -123,6 +134,11 @@ const TRAY_HINT_FILE = 'tray-hint';
 const LAST_PAGE_FILE = 'last-page';
 const THEME_FILE = 'theme';
 const NO_OFFLINE_COPY_FILE = 'no-offline-copy';
+const SHORTCUT_FILE = 'quick-capture-shortcut';
+// The keys the user has been told about, because another app has them.
+const SHORTCUT_TAKEN_FILE = 'shortcut-taken';
+const ANNOUNCED_VERSION_FILE = 'announced-version';
+const RELEASES_TIMEOUT_MS = 20_000;
 // How long a window may stay hidden while its first page loads.
 const SHOW_WINDOW_AFTER_MS = 400;
 // A page nobody has looked at for this long may be loaded again.
@@ -1109,6 +1125,62 @@ function runDesktopApp() {
 
   // Held at this level so the tray icon is not garbage collected while the app runs.
   let _tray: TrayLike | undefined;
+  let newVersion: NewVersion | undefined;
+
+  function trayMenu(shortcut: ShortcutSetting): TrayMenuOptions {
+    return {
+      platform: process.platform,
+      shortcut: shortcut.choice(),
+      shortcutWorks: shortcut.isWorking(),
+      newVersion: newVersion?.version,
+      onOpen: () => openMainWindow(),
+      onQuickCapture: quickCapture,
+      onOpenLibrary: () =>
+        openMainWindow(new URL('/library', appUrl.origin).href),
+      onOfflineCopy: () => void dialogs?.showCopy(),
+      onChooseShortcut: (choice) => chooseShortcut(shortcut, choice),
+      onGetNewVersion: openNewVersion,
+      onQuit: () => app.quit(),
+    };
+  }
+
+  function updateTrayMenu(shortcut: ShortcutSetting): void {
+    if (_tray) setTrayMenu(_tray, Menu, trayMenu(shortcut));
+  }
+
+  function openNewVersion(): void {
+    if (newVersion) openExternal(newVersion.url);
+  }
+
+  function chooseShortcut(shortcut: ShortcutSetting, choice: string): void {
+    const chosen = shortcut.choose(choice);
+    // Also after a failure: the menu has already marked what was clicked.
+    updateTrayMenu(shortcut);
+    if (chosen) return;
+    const label = (keys: string) => shortcutLabel(keys, process.platform);
+    void dialog.showMessageBox({
+      type: 'none',
+      title: 'Notesploy',
+      message: `Another app already uses ${label(choice)}`,
+      detail: shortcut.isWorking()
+        ? `The quick capture shortcut has not changed: ${label(shortcut.choice())}.`
+        : 'Choose another shortcut for quick capture.',
+      noLink: true,
+    });
+  }
+
+  // Said once for the same keys. The tray menu goes on saying so.
+  function reportTakenShortcut(shortcut: ShortcutSetting): void {
+    const told = readUserFile(SHORTCUT_TAKEN_FILE) ?? '';
+    const taken = shortcut.isWorking() ? '' : shortcut.choice();
+    if (taken === told) return;
+    writeUserFile(SHORTCUT_TAKEN_FILE, taken);
+    if (taken === '') return;
+    showNotification(
+      'The quick capture shortcut does not work',
+      `Another app already uses ${shortcutLabel(taken, process.platform)}. Choose another one in the tray menu.`,
+    );
+  }
 
   void app.whenReady().then(async () => {
     // A Microsoft Store install already has an id from its package.
@@ -1202,6 +1274,14 @@ function runDesktopApp() {
 
     createWindow();
 
+    const shortcut = createShortcutSetting({
+      globalShortcut,
+      onTrigger: quickCapture,
+      read: () => readUserFile(SHORTCUT_FILE),
+      write: (choice) => writeUserFile(SHORTCUT_FILE, choice),
+    });
+    app.on('will-quit', () => shortcut.unregister());
+
     // The tray is the way back to the app on Windows and Linux, and on macOS when the window is hidden.
     // If it cannot be created, closing the window quits instead (see background.ts).
     try {
@@ -1210,14 +1290,7 @@ function runDesktopApp() {
         Menu,
         nativeImage,
         iconPath: getAppIcon(),
-        platform: process.platform,
-        quickCaptureAccelerator: QUICK_CAPTURE_ACCELERATOR,
-        onOpen: () => openMainWindow(),
-        onQuickCapture: quickCapture,
-        onOpenLibrary: () =>
-          openMainWindow(new URL('/library', appUrl.origin).href),
-        onOfflineCopy: () => void dialogs?.showCopy(),
-        onQuit: () => app.quit(),
+        menu: trayMenu(shortcut),
       });
       trayReady = true;
       showOfflineStatus(mode.status());
@@ -1228,14 +1301,7 @@ function runDesktopApp() {
       );
     }
 
-    const shortcut = registerQuickCaptureShortcut({
-      globalShortcut,
-      onTrigger: quickCapture,
-    });
-    if (!shortcut.registered) {
-      console.warn('The quick capture shortcut is used by another app.');
-    }
-    app.on('will-quit', () => shortcut.unregister());
+    reportTakenShortcut(shortcut);
 
     // On OS X it's common to re-create a window when the dock icon is clicked.
     app.on('activate', () => {
@@ -1251,6 +1317,35 @@ function runDesktopApp() {
       updateElectronApp,
       updateSourceType: UpdateSourceType.ElectronPublicUpdateService,
       log: console,
+    });
+    startUpdateNotice({
+      isPackaged: app.isPackaged,
+      isStoreInstall: process.windowsStore === true,
+      platform: process.platform,
+      currentVersion: app.getVersion(),
+      async readReleases() {
+        const response = await session.defaultSession.fetch(RELEASES_URL, {
+          bypassCustomProtocolHandlers: true,
+          credentials: 'omit',
+          headers: { Accept: 'application/vnd.github+json' },
+          signal: AbortSignal.timeout(RELEASES_TIMEOUT_MS),
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      },
+      lastAnnounced: () => readUserFile(ANNOUNCED_VERSION_FILE),
+      setAnnounced: (version) => writeUserFile(ANNOUNCED_VERSION_FILE, version),
+      onChange: (found, isNews) => {
+        newVersion = found;
+        updateTrayMenu(shortcut);
+        if (!found || !isNews) return;
+        showNotification(
+          `Notesploy ${found.version} is available`,
+          'Click to open the download page. It is also in the tray menu.',
+          openNewVersion,
+        );
+      },
+      setTimeout: (callback, ms) => setTimeout(callback, ms),
     });
   });
 
