@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.9.0-alpha.3 (alpha)
+
+The offline copy is ready sooner. Builds are still unsigned, so Windows and macOS
+may show a warning the first time you open the app.
+
+### Changed
+
+- The first download of the offline copy, and the one after an update of the web
+  app, fetches up to 12 files at a time instead of 3.
+
 ## 0.9.0-alpha.2 (alpha)
 
 Notesploy opens right away and keeps working without a connection. Builds are
