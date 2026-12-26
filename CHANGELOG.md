@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.9.0-alpha.4 (alpha)
+
+Notesploy tells you about new versions, and the offline copy is ready sooner.
+Builds are still unsigned, so Windows and macOS may show a warning the first time
+you open the app. There is no published alpha.3; its change is part of this
+version.
+
 ### Added
 
 - Notesploy tells you once when there is a new version to install by hand, such
@@ -9,19 +16,14 @@
 - **Quick capture shortcut** in the tray menu: choose other keys, or turn the
   shortcut off.
 
-### Fixed
-
-- When another app already uses the quick capture shortcut, Notesploy now says so.
-
-## 0.9.0-alpha.3 (alpha)
-
-The offline copy is ready sooner. Builds are still unsigned, so Windows and macOS
-may show a warning the first time you open the app.
-
 ### Changed
 
 - The first download of the offline copy, and the one after an update of the web
   app, fetches up to 12 files at a time instead of 3.
+
+### Fixed
+
+- When another app already uses the quick capture shortcut, Notesploy now says so.
 
 ## 0.9.0-alpha.2 (alpha)
 
