@@ -179,6 +179,43 @@ describe('createBackgroundLifecycle', () => {
     expect(quit).toHaveBeenCalledTimes(1);
   });
 
+  it('waits for the last window when there is no tray and others are open', () => {
+    const { app, quit } = fakeApp();
+    let others = 2;
+    let isVisible = true;
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'linux',
+      app,
+      hasTray: () => false,
+      hasOtherWindows: () => others > 0,
+    });
+    const { win, close } = fakeWindow({ isVisible: () => isVisible });
+    lifecycle.attach(win);
+
+    others = 1;
+    lifecycle.otherWindowClosed();
+    others = 0;
+    lifecycle.otherWindowClosed();
+    expect(quit).not.toHaveBeenCalled();
+
+    others = 1;
+    expect(close().preventDefault).toHaveBeenCalledTimes(1);
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    isVisible = false;
+    expect(quit).not.toHaveBeenCalled();
+    others = 0;
+    lifecycle.otherWindowClosed();
+    expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('goes on in the tray when the last other window closes', () => {
+    const { app, quit } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({ platform: 'win32', app });
+    lifecycle.attach(fakeWindow({ isVisible: () => false }).win);
+    lifecycle.otherWindowClosed();
+    expect(quit).not.toHaveBeenCalled();
+  });
+
   it('keeps hiding on macOS without a tray, because the dock brings the window back', () => {
     const { app, quit } = fakeApp();
     const lifecycle = createBackgroundLifecycle({

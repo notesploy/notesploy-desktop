@@ -17,6 +17,7 @@ export interface LifecycleWindow {
   isMinimized(): boolean;
   restore(): void;
   isDestroyed?(): boolean;
+  isVisible?(): boolean;
 }
 
 export interface LifecycleApp {
@@ -36,6 +37,8 @@ export interface BackgroundLifecycleOptions {
   // Whether a tray icon exists to bring the window back. Read when a close happens, because the
   // tray is created after the first window. Defaults to true.
   hasTray?: () => boolean;
+  // Whether other windows are open, which the user may still be reading in.
+  hasOtherWindows?: () => boolean;
   // Called once, the first time a window is hidden to the tray on Windows or Linux.
   onFirstHide?: () => void;
   // The caller persists the "hint already shown" flag.
@@ -81,6 +84,12 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions) {
       // Without a tray there is no way back to a hidden window on Windows or Linux, so quit.
       // macOS keeps the window hidden: the dock icon brings it back.
       if (!hasTray() && options.platform !== 'darwin') {
+        if (options.hasOtherWindows?.()) {
+          // The last of them ends the app (otherWindowClosed).
+          event.preventDefault();
+          window.hide();
+          return;
+        }
         markQuitting();
         options.app.quit();
         return;
@@ -98,6 +107,14 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions) {
     });
   }
 
+  // Called when one of the other windows has closed. A hidden main window could not be brought back
+  // without a tray icon, and the app would go on where nobody sees it.
+  function otherWindowClosed(): void {
+    if (quitting || hasTray() || options.platform === 'darwin') return;
+    if (options.hasOtherWindows?.() || current?.isVisible?.()) return;
+    options.app.quit();
+  }
+
   // The updater closes windows itself after this event, so it must mark the quit first.
   function attachUpdater(updater: LifecycleUpdater): void {
     updater.on('before-quit-for-update', () => markQuitting());
@@ -112,6 +129,7 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions) {
     markQuitting,
     cancelQuit,
     attach,
+    otherWindowClosed,
     attachUpdater,
     show: showWindow,
     isQuitting: () => quitting,

@@ -50,8 +50,8 @@ export interface LoadRecovery {
   // Loads a URL in the window and arms the stall timer for app-origin pages. Main must load
   // through this so the timer covers every navigation it starts.
   load(url: string): void;
-  // The user has thought about leaving the page. The time for the new one starts only now.
-  restartTimers(): void;
+  // The address on its way into the window, until its page begins to show.
+  loading(): string | undefined;
   isUnresponsive(): boolean;
   hasShownOfflinePage(): boolean;
 }
@@ -228,9 +228,7 @@ export function attachLoadRecovery(
 
   return {
     load,
-    restartTimers: () => {
-      if (!settled) startTimers(current);
-    },
+    loading: () => (settled || answered ? undefined : current),
     isUnresponsive: () => unresponsive,
     hasShownOfflinePage: () => offlineShown,
   };

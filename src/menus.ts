@@ -1,4 +1,5 @@
 import type { ContextMenuParams, MenuItemConstructorOptions } from 'electron';
+import type { ZoomStep } from './zoom';
 
 export const HELP_URL = 'https://notesploy.com';
 // Address is a placeholder until the support inbox is confirmed.
@@ -14,13 +15,23 @@ export interface AppMenuOptions {
   onOpenSettings: () => void;
   onBack: () => void;
   onForward: () => void;
+  onReload: (ignoringCache: boolean) => void;
   onFind: () => void;
+  onFindNext: () => void;
+  onFindPrevious: () => void;
+  onZoom: (step: ZoomStep) => void;
   onOpenLink: (url: string) => void;
   onCheckForUpdates?: () => void;
 }
 
 export interface ContextMenuOptions {
   isPackaged: boolean;
+  // A page that opens in the app and not in the browser.
+  isOwnLink: (url: string) => boolean;
+  onOpenOwnLink: (url: string) => void;
+  onOpenInNewWindow: (url: string) => void;
+  // The languages to choose from, for the menu of a text field. Empty where there is no choice.
+  spellingLanguages: () => MenuItemConstructorOptions[];
   onOpenLink: (url: string) => void;
   onCopyLink: (url: string) => void;
   onInspect: (x: number, y: number) => void;
@@ -73,26 +84,22 @@ function fileItems(options: AppMenuOptions): MenuItemConstructorOptions[] {
   ];
 }
 
-// More keys for the same zoom actions: '+' typed with Shift, and the number pad. An item has
-// room for one accelerator, so these are hidden copies.
-const EXTRA_ZOOM_ITEMS = (
-  [
-    ['zoomIn', 'CmdOrCtrl+Plus'],
-    ['zoomIn', 'CmdOrCtrl+numadd'],
-    ['zoomOut', 'CmdOrCtrl+numsub'],
-    ['resetZoom', 'CmdOrCtrl+num0'],
-  ] as const
-).map(
-  ([role, accelerator]): MenuItemConstructorOptions => ({
-    role,
-    accelerator,
-    visible: false,
-    acceleratorWorksWhenHidden: true,
-  }),
-);
+// Another key for something in the same menu. An item has room for one accelerator.
+const hiddenKey = (
+  accelerator: string,
+  click: () => void,
+): MenuItemConstructorOptions => ({
+  accelerator,
+  click,
+  visible: false,
+  acceleratorWorksWhenHidden: true,
+});
 
 function viewItems(options: AppMenuOptions): MenuItemConstructorOptions[] {
   const isMac = options.platform === 'darwin';
+  const zoomIn = () => options.onZoom('in');
+  const zoomOut = () => options.onZoom('out');
+  const resetZoom = () => options.onZoom('reset');
   return [
     {
       label: 'Back',
@@ -106,8 +113,17 @@ function viewItems(options: AppMenuOptions): MenuItemConstructorOptions[] {
       click: () => options.onForward(),
     },
     { type: 'separator' },
-    { role: 'reload' },
-    { role: 'forceReload' },
+    // Not the roles: a page with unsaved text has to save first, and the zoom shows its level.
+    {
+      label: 'Reload',
+      accelerator: 'CmdOrCtrl+R',
+      click: () => options.onReload(false),
+    },
+    {
+      label: 'Force reload',
+      accelerator: 'CmdOrCtrl+Shift+R',
+      click: () => options.onReload(true),
+    },
     ...(options.isPackaged ? [] : [{ role: 'toggleDevTools' as const }]),
     { type: 'separator' },
     {
@@ -115,11 +131,27 @@ function viewItems(options: AppMenuOptions): MenuItemConstructorOptions[] {
       accelerator: 'CmdOrCtrl+F',
       click: () => options.onFind(),
     },
+    {
+      label: 'Find next',
+      accelerator: 'CmdOrCtrl+G',
+      click: () => options.onFindNext(),
+    },
+    {
+      label: 'Find previous',
+      accelerator: 'CmdOrCtrl+Shift+G',
+      click: () => options.onFindPrevious(),
+    },
+    hiddenKey('F3', () => options.onFindNext()),
+    hiddenKey('Shift+F3', () => options.onFindPrevious()),
     { type: 'separator' },
-    { role: 'resetZoom', accelerator: 'CmdOrCtrl+0' },
-    { role: 'zoomIn', accelerator: 'CmdOrCtrl+=' },
-    { role: 'zoomOut', accelerator: 'CmdOrCtrl+-' },
-    ...EXTRA_ZOOM_ITEMS,
+    { label: 'Actual size', accelerator: 'CmdOrCtrl+0', click: resetZoom },
+    { label: 'Zoom in', accelerator: 'CmdOrCtrl+=', click: zoomIn },
+    { label: 'Zoom out', accelerator: 'CmdOrCtrl+-', click: zoomOut },
+    // '+' typed with Shift, and the number pad.
+    hiddenKey('CmdOrCtrl+Plus', zoomIn),
+    hiddenKey('CmdOrCtrl+numadd', zoomIn),
+    hiddenKey('CmdOrCtrl+numsub', zoomOut),
+    hiddenKey('CmdOrCtrl+num0', resetZoom),
     { type: 'separator' },
     { role: 'togglefullscreen' },
   ];
@@ -205,6 +237,9 @@ function spellingItems(
         click: () => options.onReplaceMisspelling(suggestion),
       }),
     ),
+    ...(suggestions.length === 0
+      ? [{ label: 'No suggestions', enabled: false }]
+      : []),
     {
       label: 'Add to dictionary',
       click: () => options.onAddToDictionary(word),
@@ -213,9 +248,15 @@ function spellingItems(
   ];
 }
 
-function editItems(params: ContextMenuParams): MenuItemConstructorOptions[] {
+function editItems(
+  params: ContextMenuParams,
+  options: ContextMenuOptions,
+): MenuItemConstructorOptions[] {
   const flags = params.editFlags;
   if (params.isEditable) {
+    // The find bar and some fields of the web app are not checked at all.
+    const languages =
+      params.spellcheckEnabled === false ? [] : options.spellingLanguages();
     return [
       { role: 'undo', enabled: flags.canUndo },
       { role: 'redo', enabled: flags.canRedo },
@@ -223,7 +264,18 @@ function editItems(params: ContextMenuParams): MenuItemConstructorOptions[] {
       { role: 'cut', enabled: flags.canCut },
       { role: 'copy', enabled: flags.canCopy },
       { role: 'paste', enabled: flags.canPaste },
+      {
+        role: 'pasteAndMatchStyle',
+        label: 'Paste as plain text',
+        enabled: flags.canPaste,
+      },
       { role: 'selectAll', enabled: flags.canSelectAll },
+      ...(languages.length > 0
+        ? [
+            { type: 'separator' as const },
+            { label: 'Spelling', submenu: languages },
+          ]
+        : []),
     ];
   }
   // Read-only content only offers the items that can act on the current page.
@@ -247,15 +299,24 @@ function linkItems(
 ): MenuItemConstructorOptions[] {
   const url = params.linkURL;
   if (!url) return [];
-  return [
-    ...(isOpenableLink(url)
+  const openItems = options.isOwnLink(url)
+    ? [
+        { label: 'Open link', click: () => options.onOpenOwnLink(url) },
+        {
+          label: 'Open link in new window',
+          click: () => options.onOpenInNewWindow(url),
+        },
+      ]
+    : isOpenableLink(url)
       ? [
           {
             label: 'Open link in browser',
             click: () => options.onOpenLink(url),
           },
         ]
-      : []),
+      : [];
+  return [
+    ...openItems,
     { label: 'Copy link address', click: () => options.onCopyLink(url) },
   ];
 }
@@ -286,7 +347,7 @@ export function buildContextMenuTemplate(
 
   return tidy([
     ...spellingItems(params, options),
-    ...editItems(params),
+    ...editItems(params, options),
     { type: 'separator' },
     ...linkItems(params, options),
     { type: 'separator' },
