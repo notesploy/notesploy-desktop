@@ -351,6 +351,11 @@ export function createFindBar<V extends FindBarView>(
   // itself while the user types in it. Those keys go to the page instead.
   function handlePageKey(input: FindBarKeyInput): boolean {
     if (input.type !== 'keyDown' || input.alt) return false;
+    if (input.key === 'F5') {
+      if (input.control) page.reloadIgnoringCache();
+      else page.reload();
+      return true;
+    }
     if (!input.control && !input.meta) return false;
     switch (input.key) {
       case '=':

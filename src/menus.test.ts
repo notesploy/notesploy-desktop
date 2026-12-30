@@ -4,7 +4,6 @@ import {
   buildAppMenuTemplate,
   buildContextMenuTemplate,
   HELP_URL,
-  REPORT_ISSUE_URL,
 } from './menus';
 
 type Item = MenuItemConstructorOptions;
@@ -24,6 +23,8 @@ function appOptions(
     onForward: vi.fn(),
     onFind: vi.fn(),
     onOpenLink: vi.fn(),
+    onKeyboardShortcuts: vi.fn(),
+    onSendFeedback: vi.fn(),
     ...overrides,
   };
 }
@@ -236,15 +237,24 @@ describe('buildAppMenuTemplate on macOS', () => {
     expect(find(dev, { role: 'toggleDevTools' })).toBeDefined();
   });
 
-  it('opens the help and issue links through onOpenLink', () => {
+  it('opens help in the browser, and the shortcuts and feedback in the app', () => {
     const options = appOptions();
     const template = buildAppMenuTemplate(options);
     press(find(template, { label: 'Notesploy help' }));
-    press(find(template, { label: 'Report an issue' }));
-    expect(options.onOpenLink).toHaveBeenNthCalledWith(1, HELP_URL);
-    expect(options.onOpenLink).toHaveBeenNthCalledWith(2, REPORT_ISSUE_URL);
-    expect(HELP_URL).toBe('https://notesploy.com');
-    expect(REPORT_ISSUE_URL.startsWith('mailto:')).toBe(true);
+    expect(options.onOpenLink).toHaveBeenCalledExactlyOnceWith(HELP_URL);
+    expect(HELP_URL).toBe('https://notesploy.com/support');
+    press(find(template, { label: 'Keyboard shortcuts' }));
+    expect(options.onKeyboardShortcuts).toHaveBeenCalledTimes(1);
+    press(find(template, { label: 'Send feedback…' }));
+    expect(options.onSendFeedback).toHaveBeenCalledTimes(1);
+  });
+
+  it('has no reload keys of other systems', () => {
+    const view = find(buildAppMenuTemplate(appOptions()), {
+      label: 'View',
+    }) as Item;
+    const keys = (view.submenu as Item[]).map((item) => item.accelerator);
+    expect(keys).not.toContain('F5');
   });
 });
 
@@ -290,6 +300,40 @@ describe('buildAppMenuTemplate on Windows and Linux', () => {
     expect(options.onPrint).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['win32', 'linux'] as const)(
+    'reloads with F5 as well, as a browser does, on %s',
+    (platform) => {
+      const view = find(buildAppMenuTemplate(appOptions({ platform })), {
+        label: 'View',
+      }) as Item;
+      const reload = (view.submenu as Item[]).filter(
+        ({ role }) => role === 'reload' || role === 'forceReload',
+      );
+      expect(
+        reload.map((item) => [
+          item.role,
+          item.accelerator,
+          item.visible !== false,
+        ]),
+      ).toEqual([
+        ['reload', undefined, true],
+        ['forceReload', undefined, true],
+        ['reload', 'F5', false],
+        ['forceReload', 'CmdOrCtrl+F5', false],
+      ]);
+    },
+  );
+
+  it('can be quit with Ctrl+Q on Linux, where there may be no tray', () => {
+    const quitOn = (platform: NodeJS.Platform) =>
+      find(buildAppMenuTemplate(appOptions({ platform })), { role: 'quit' });
+    expect(quitOn('linux')).toMatchObject({
+      label: 'Quit Notesploy',
+      accelerator: 'Ctrl+Q',
+    });
+    expect(quitOn('win32')).toBeUndefined();
+  });
+
   it('hides toggleDevTools in packaged Windows builds', () => {
     const template = buildAppMenuTemplate(
       appOptions({ platform: 'win32', isPackaged: true }),
@@ -300,15 +344,14 @@ describe('buildAppMenuTemplate on Windows and Linux', () => {
 
 describe('buildAppMenuTemplate on every platform', () => {
   it.each(['darwin', 'win32', 'linux'] as const)(
-    'offers the offline copy and gives quick capture no menu key on %s',
+    'offers the offline copy, and quick capture with a key of its own, on %s',
     (platform) => {
       const options = appOptions({ platform });
       const template = buildAppMenuTemplate(options);
       press(find(template, { label: 'Offline copy…' }));
       expect(options.onOfflineCopy).toHaveBeenCalledTimes(1);
-      // The global shortcut already covers it.
       const capture = find(template, { label: 'Quick capture…' });
-      expect(capture?.accelerator).toBeUndefined();
+      expect(capture?.accelerator).toBe('CmdOrCtrl+N');
     },
   );
 

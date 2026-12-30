@@ -19,10 +19,12 @@ import {
   Tray,
   WebContentsView,
   type BrowserWindowConstructorOptions,
+  type MenuItemConstructorOptions,
   type Session,
   type WebContents,
   type WebPreferences,
 } from 'electron';
+import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import dns from 'node:dns';
 import fs from 'node:fs';
@@ -39,6 +41,11 @@ import {
   setupSingleInstance,
   type DeepLink,
 } from './deep-link';
+import {
+  SETTINGS_CHANGED_CHANNEL,
+  type DesktopSettingChange,
+  type DesktopSettingsReply,
+} from './desktop-settings';
 import {
   CANCEL_BROWSER_SIGN_IN_CHANNEL,
   createBrowserSignInIpc,
@@ -62,7 +69,18 @@ import { createFindBar, type FindBar } from './find-bar';
 import { createLastPage, isWorkspacePath } from './last-page';
 import { createActiveNotifications } from './notifications';
 import { attachLoadRecovery, type LoadRecovery } from './load-recovery';
-import { buildAppMenuTemplate, buildContextMenuTemplate } from './menus';
+import {
+  createLoginItem,
+  createLoginItemOffer,
+  HIDDEN_FLAG,
+  removeLoginItemOnUninstall,
+  startsHidden,
+} from './login-item';
+import {
+  buildAppMenuTemplate,
+  buildContextMenuTemplate,
+  FEEDBACK_EMAIL_URL,
+} from './menus';
 import { createOfflineDialogs } from './offline-dialogs';
 import { createOfflineMode, type OfflineStatus } from './offline/offline-mode';
 import { keepOpenNotes, parseOpenNotes } from './offline/open-notes';
@@ -101,30 +119,33 @@ import {
   isSafeExternalUrl,
 } from './security';
 import { createSignInRetryTarget } from './retry-target';
+import { answerSettings, createSettingsService } from './settings-service';
+import { shortcutLines } from './shortcut-list';
 import {
   createShortcutSetting,
+  SHORTCUT_OFF,
   shortcutLabel,
   type ShortcutSetting,
 } from './shortcut-setting';
+import { createShortcutWindow, SHORTCUT_WINDOW_SIZE } from './shortcut-window';
 import {
   createTray,
   setTrayMenu,
+  trayHint,
+  trayIconPath,
   trayTooltip,
   type TrayLike,
   type TrayMenuOptions,
 } from './tray';
-import {
-  RELEASES_URL,
-  startUpdateNotice,
-  type NewVersion,
-} from './update-notice';
+import { lookForTray } from './tray-support';
+import { createUpdateNotice, RELEASES_URL } from './update-notice';
 import { startAutoUpdates } from './updater';
+import { createUpdates } from './updates';
 import {
   applyMaximized,
   createWindowStateKeeper,
   loadWindowState,
-  MIN_HEIGHT,
-  MIN_WIDTH,
+  minimumSize,
   windowBoundsOptions,
 } from './window-state';
 import { nextZoomLevel } from './zoom';
@@ -138,7 +159,12 @@ const SHORTCUT_FILE = 'quick-capture-shortcut';
 // The keys the user has been told about, because another app has them.
 const SHORTCUT_TAKEN_FILE = 'shortcut-taken';
 const ANNOUNCED_VERSION_FILE = 'announced-version';
+const QUIT_ON_CLOSE_FILE = 'quit-on-close';
+// How many quick captures were saved, until the app has offered to open at sign-in.
+const CAPTURES_SAVED_FILE = 'captures-saved';
 const RELEASES_TIMEOUT_MS = 20_000;
+// How long a Linux desktop may take to say whether it has a tray.
+const TRAY_ANSWER_TIMEOUT_MS = 3_000;
 // How long a window may stay hidden while its first page loads.
 const SHOW_WINDOW_AFTER_MS = 400;
 // A page nobody has looked at for this long may be loaded again.
@@ -159,6 +185,7 @@ const WINDOWS_APP_USER_MODEL_ID = 'com.squirrel.Notesploy.Notesploy';
 
 if (started) {
   // Handle creating/removing shortcuts on Windows when installing/uninstalling.
+  removeLoginItemOnUninstall(process.argv, app, WINDOWS_APP_USER_MODEL_ID);
   app.quit();
 } else {
   app.enableSandbox();
@@ -174,6 +201,8 @@ function runDesktopApp() {
     onSecondInstance: (argv) => {
       const link = findDeepLinkInArgv(argv);
       if (link) openDeepLink(link);
+      // The computer started it, not the user.
+      else if (argv.includes(HIDDEN_FLAG)) return;
       // It may be gone although the app runs. Before the first one, there is one on its way.
       else if (mainWindowRef) openMainWindow();
     },
@@ -394,14 +423,17 @@ function runDesktopApp() {
     browserSignInIpc.cancel(event),
   );
 
-  // Set once the tray icon exists. Without one, Windows and Linux quit on close (see background.ts).
+  // Set once the tray icon can be seen. Without one, Windows and Linux quit on close (see
+  // background.ts).
   let trayReady = false;
+  let quitOnClose = fs.existsSync(userDataFile(QUIT_ON_CLOSE_FILE));
 
   // Closing the window hides it; only Quit (or the OS shutting down) ends the app.
   const lifecycle = createBackgroundLifecycle({
     platform: process.platform,
     app,
     hasTray: () => trayReady,
+    keepRunning: () => !quitOnClose,
     onFirstHide: showTrayHint,
     hasShownHint: () => fs.existsSync(userDataFile(TRAY_HINT_FILE)),
     setShownHint: () => writeUserFile(TRAY_HINT_FILE, ''),
@@ -553,6 +585,7 @@ function runDesktopApp() {
         if (contents) void runInPage(contents.mainFrame, PAGE_STAYS);
       },
       onStatus: showOfflineStatus,
+      onSynced: () => settings.changed(),
       onSignedOut: () => lastPage.clear(),
       log: (message) => {
         if (!app.isPackaged) console.info(message);
@@ -563,10 +596,7 @@ function runDesktopApp() {
       offline: {
         ...mode,
         setKeepCopy: (keep) => {
-          // Remembered for the next start.
-          if (keep)
-            fs.rmSync(userDataFile(NO_OFFLINE_COPY_FILE), { force: true });
-          else writeUserFile(NO_OFFLINE_COPY_FILE, '');
+          rememberKeepCopy(keep);
           return mode.setKeepCopy(keep);
         },
       },
@@ -589,6 +619,12 @@ function runDesktopApp() {
     return mode;
   }
 
+  // For the next start.
+  function rememberKeepCopy(keep: boolean): void {
+    if (keep) fs.rmSync(userDataFile(NO_OFFLINE_COPY_FILE), { force: true });
+    else writeUserFile(NO_OFFLINE_COPY_FILE, '');
+  }
+
   // The main window's page, when it is one of Notesploy's own.
   function appPage(): WebContents | undefined {
     if (!mainWindowRef || mainWindowRef.isDestroyed()) return undefined;
@@ -601,6 +637,7 @@ function runDesktopApp() {
   function showOfflineStatus(status: OfflineStatus): void {
     _tray?.setToolTip(trayTooltip(status));
     appPage()?.send(OFFLINE_STATUS_CHANNEL, status);
+    settings.changed();
   }
 
   // The page could not reach Notesploy. Answers true when the same request now stays on this computer.
@@ -671,6 +708,7 @@ function runDesktopApp() {
       if (!check.ok) return check;
       try {
         await offline.capture(check.capture);
+        loginItemOffer.captured();
         return { ok: true };
       } catch {
         return failed;
@@ -686,17 +724,25 @@ function runDesktopApp() {
     title: string,
     body: string,
     onClick?: () => void,
+    onShown?: () => void,
   ): void {
     if (!Notification.isSupported()) return;
     const notification = new Notification({ title, body });
     activeNotifications.hold(notification, onClick);
+    if (onShown) notification.once('show', onShown);
     notification.show();
   }
 
-  function showTrayHint() {
+  function showTrayHint(shown: () => void) {
+    const choice = shortcut?.isWorking() ? shortcut.choice() : SHORTCUT_OFF;
     showNotification(
       'Notesploy is still running',
-      'Open it from the tray icon. Quit from the tray menu to close it.',
+      trayHint(
+        process.platform,
+        choice === SHORTCUT_OFF ? '' : shortcutLabel(choice, process.platform),
+      ),
+      () => openMainWindow(),
+      shown,
     );
   }
 
@@ -824,27 +870,36 @@ function runDesktopApp() {
       : appUrl.href;
   }
 
-  function createWindow(firstUrl: string = startUrl()): BrowserWindow {
+  // Hidden when the computer started the app: the page loads, and the window waits in the tray.
+  function createWindow(
+    firstUrl: string = startUrl(),
+    hidden = false,
+  ): BrowserWindow {
     const savedState = loadWindowState({
       readFile: () => fs.readFileSync(userDataFile(WINDOW_STATE_FILE), 'utf8'),
       displays: screen.getAllDisplays(),
+      primary: screen.getPrimaryDisplay(),
     });
 
     const mainWindow = new BrowserWindow({
       title: 'Notesploy',
       ...windowBoundsOptions(savedState),
-      minWidth: MIN_WIDTH,
-      minHeight: MIN_HEIGHT,
+      ...minimumSize(savedState),
       ...windowChrome(),
     });
 
     if (!isMac) mainWindow.setMenuBarVisibility(false);
-    applyMaximized(mainWindow, savedState);
-    windowStateKeeper.track(mainWindow);
+    const placeWindow = () => {
+      applyMaximized(mainWindow, savedState);
+      windowStateKeeper.track(mainWindow);
+    };
+    // Maximizing a window shows it.
+    if (hidden) mainWindow.once('show', placeWindow);
+    else placeWindow();
     lifecycle.attach(mainWindow);
 
     mainWindow.on('page-title-updated', (event) => event.preventDefault());
-    showWhenReady(mainWindow);
+    if (!hidden) showWhenReady(mainWindow);
 
     if (!app.isPackaged) {
       mainWindow.webContents.once('did-navigate', (_event, url, status) => {
@@ -1125,60 +1180,312 @@ function runDesktopApp() {
 
   // Held at this level so the tray icon is not garbage collected while the app runs.
   let _tray: TrayLike | undefined;
-  let newVersion: NewVersion | undefined;
+  // Set once the app is ready.
+  let shortcut: ShortcutSetting | undefined;
+  // As it was built, for the list of keyboard shortcuts.
+  let appMenu: MenuItemConstructorOptions[] = [];
+  const isStoreInstall = process.windowsStore === true;
 
-  function trayMenu(shortcut: ShortcutSetting): TrayMenuOptions {
+  const loginItem = createLoginItem({
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    isStoreInstall,
+    execPath: process.execPath,
+    app,
+    files: {
+      exists: (file) => fs.existsSync(file),
+      read: (file) => fs.readFileSync(file, 'utf8'),
+      write: (file, contents) => {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, contents);
+      },
+      remove: (file) => fs.rmSync(file, { force: true }),
+    },
+    windowsName: WINDOWS_APP_USER_MODEL_ID,
+    autostartFolder: path.join(
+      process.env.XDG_CONFIG_HOME || path.join(app.getPath('home'), '.config'),
+      'autostart',
+    ),
+  });
+
+  // New versions, whether they install themselves or not (updates.ts).
+  const updateNotice = createUpdateNotice({
+    isPackaged: app.isPackaged,
+    isStoreInstall,
+    platform: process.platform,
+    arch: process.arch,
+    currentVersion: app.getVersion(),
+    async readReleases() {
+      const response = await session.defaultSession.fetch(RELEASES_URL, {
+        bypassCustomProtocolHandlers: true,
+        credentials: 'omit',
+        headers: { Accept: 'application/vnd.github+json' },
+        signal: AbortSignal.timeout(RELEASES_TIMEOUT_MS),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.json();
+    },
+    lastAnnounced: () => readUserFile(ANNOUNCED_VERSION_FILE),
+    setAnnounced: (version) => writeUserFile(ANNOUNCED_VERSION_FILE, version),
+    onChange: (found, isNews) => updates.found(found, isNews),
+    setTimeout: (callback, ms) => setTimeout(callback, ms),
+  });
+  const updates = createUpdates({
+    currentVersion: app.getVersion(),
+    isStoreInstall,
+    autoUpdater,
+    lookNow: () => updateNotice.checkNow(),
+    openUrl: (url) => openExternal(url),
+    notify: showNotification,
+    onChange: () => {
+      settings.changed();
+      // The menu also shows whether the new version is still being fetched.
+      updateTrayMenu();
+    },
+  });
+
+  const shortcutWindow = createShortcutWindow({
+    platform: process.platform,
+    ipcMain,
+    createWindow: () => {
+      const window = new BrowserWindow({
+        title: 'Quick capture shortcut',
+        ...SHORTCUT_WINDOW_SIZE,
+        useContentSize: true,
+        resizable: false,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        ...windowChrome(),
+        webPreferences: {
+          ...securePreferences(),
+          preload: path.join(__dirname, 'shortcut-window-preload.cjs'),
+        },
+      });
+      // Alt would open the menu bar instead of being recorded.
+      if (!isMac) window.removeMenu();
+      window.on('page-title-updated', (event) => event.preventDefault());
+      showWhenReady(window);
+      return window;
+    },
+    shortcut: () => shortcut,
+    isDark,
+    onChange: () => settings.changed(),
+  });
+
+  // What the Settings page and the tray menu show and change (settings-service.ts).
+  const settings = createSettingsService({
+    version: app.getVersion(),
+    platform: process.platform,
+    shortcut: () => shortcut,
+    offline: () => offline,
+    setKeepCopy: async (keep) => {
+      rememberKeepCopy(keep);
+      await offline?.setKeepCopy(keep);
+    },
+    loginItem,
+    // Without a tray, closing the window always quits. On macOS it never does.
+    keepRunning: () => (isMac || !trayReady ? null : !quitOnClose),
+    setKeepRunning: (keep) => {
+      quitOnClose = !keep;
+      if (keep) fs.rmSync(userDataFile(QUIT_ON_CLOSE_FILE), { force: true });
+      else writeUserFile(QUIT_ON_CLOSE_FILE, '');
+    },
+    updates,
+    recordShortcut: () => shortcutWindow.open(),
+    reviewChanges: () => void dialogs?.review(),
+    quickCapture,
+    onChange: (current) => {
+      updateTrayMenu();
+      for (const { webContents } of BrowserWindow.getAllWindows()) {
+        if (isAllowedOrigin(webContents.getURL(), appUrl.origin)) {
+          webContents.send(SETTINGS_CHANGED_CHANNEL, current);
+        }
+      }
+    },
+  });
+  answerSettings({ ipcMain, isFromApp, settings });
+
+  // Quick capture is no use after a restart when the app is not running.
+  const loginItemOffer = createLoginItemOffer({
+    loginItem,
+    read: () => readUserFile(CAPTURES_SAVED_FILE),
+    write: (text) => writeUserFile(CAPTURES_SAVED_FILE, text),
+    offer: (shown) =>
+      showNotification(
+        'Keep quick capture ready after a restart?',
+        'Click to open Notesploy in the background when you sign in to this computer.',
+        () => void openAtLogin(),
+        shown,
+      ),
+  });
+
+  async function openAtLogin(): Promise<void> {
+    const reply = await changeSetting({ name: 'startAtLogin', value: true });
+    if (!reply.ok) return;
+    showNotification(
+      'Quick capture is ready after every restart',
+      'You can change this in the tray menu.',
+    );
+  }
+
+  function tell(message: string, detail?: string): void {
+    const box = { type: 'none' as const, title: 'Notesploy', noLink: true };
+    void dialog.showMessageBox({ ...box, message, detail });
+  }
+
+  /** A choice from the menu. What went wrong is said in a box. */
+  async function changeSetting(
+    change: DesktopSettingChange,
+  ): Promise<DesktopSettingsReply> {
+    const reply = await settings.set(change);
+    // Also after a refusal: the menu has already marked what was clicked.
+    updateTrayMenu();
+    if (!reply.ok) tell('This setting has not changed', reply.message);
+    return reply;
+  }
+
+  function trayMenu(): TrayMenuOptions | undefined {
+    const current = settings.read();
+    if (!current) return undefined;
     return {
       platform: process.platform,
-      shortcut: shortcut.choice(),
-      shortcutWorks: shortcut.isWorking(),
-      newVersion: newVersion?.version,
+      version: current.version,
+      shortcut: current.shortcut.choice,
+      shortcutWorks: current.shortcut.works,
+      update: current.update,
+      canInstall: updates.answer().state !== 'downloading',
+      waiting: current.offlineCopy.waiting,
+      attention: current.offlineCopy.attention,
+      startAtLogin: current.startAtLogin,
+      keepRunning: current.keepRunning,
+      onInstallUpdate: () => updates.install(),
+      onReview: () => void dialogs?.review(),
       onOpen: () => openMainWindow(),
       onQuickCapture: quickCapture,
-      onOpenLibrary: () =>
-        openMainWindow(new URL('/library', appUrl.origin).href),
+      onChooseShortcut: chooseShortcut,
+      onRecordShortcut: () => shortcutWindow.open(),
+      onOpenLibrary: () => openInApp(new URL('/library', appUrl.origin).href),
       onOfflineCopy: () => void dialogs?.showCopy(),
-      onChooseShortcut: (choice) => chooseShortcut(shortcut, choice),
-      onGetNewVersion: openNewVersion,
+      onOpenSettings: () => openInApp(new URL('/settings', appUrl.origin).href),
+      onStartAtLogin: (value) =>
+        void changeSetting({ name: 'startAtLogin', value }),
+      onKeepRunning: (value) =>
+        void changeSetting({ name: 'keepRunning', value }),
+      onCheckForUpdates: () => void checkForUpdates(),
+      onKeyboardShortcuts: showKeyboardShortcuts,
+      onSendFeedback: sendFeedback,
       onQuit: () => app.quit(),
     };
   }
 
-  function updateTrayMenu(shortcut: ShortcutSetting): void {
-    if (_tray) setTrayMenu(_tray, Menu, trayMenu(shortcut));
+  function updateTrayMenu(): void {
+    const menu = _tray && trayMenu();
+    if (_tray && menu) setTrayMenu(_tray, Menu, menu);
   }
 
-  function openNewVersion(): void {
-    if (newVersion) openExternal(newVersion.url);
+  // The tray is the way back to the app on Windows and Linux, and on macOS when the window is hidden.
+  // If it cannot be created, closing the window quits instead (see background.ts).
+  function makeTray(): void {
+    const menu = trayMenu();
+    if (!menu) return;
+    try {
+      _tray?.destroy();
+      _tray = undefined;
+      _tray = createTray({
+        Tray,
+        Menu,
+        nativeImage,
+        iconPath: trayIconPath(process.platform, iconsDirectory, getAppIcon()),
+        menu,
+      });
+    } catch (error) {
+      console.error(
+        'Could not create the tray icon:',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
   }
 
-  function chooseShortcut(shortcut: ShortcutSetting, choice: string): void {
-    const chosen = shortcut.choose(choice);
-    // Also after a failure: the menu has already marked what was clicked.
-    updateTrayMenu(shortcut);
-    if (chosen) return;
-    const label = (keys: string) => shortcutLabel(keys, process.platform);
-    void dialog.showMessageBox({
+  function showKeyboardShortcuts(): void {
+    if (!shortcut) return;
+    const quickCaptureKeys = {
+      choice: shortcut.choice(),
+      works: shortcut.isWorking(),
+    };
+    const lines = shortcutLines({
+      platform: process.platform,
+      menu: appMenu,
+      quickCapture: quickCaptureKeys,
+    });
+    tell('Keyboard shortcuts', lines.join('\n'));
+  }
+
+  // The form in Settings needs somebody who is signed in. Everybody else can write an email.
+  function sendFeedback(): void {
+    const page = appPage();
+    if (!page || isWorkspacePath(new URL(page.getURL()).pathname)) {
+      openInApp(new URL('/settings/help', appUrl.origin).href);
+      return;
+    }
+    const subject = `Notesploy ${app.getVersion()} (${process.platform})`;
+    openExternal(
+      `${FEEDBACK_EMAIL_URL}?subject=${encodeURIComponent(subject)}`,
+    );
+  }
+
+  async function checkForUpdates(): Promise<void> {
+    const { message, detail, action } = updates.describe(await updates.check());
+    const { response } = await dialog.showMessageBox({
       type: 'none',
       title: 'Notesploy',
-      message: `Another app already uses ${label(choice)}`,
-      detail: shortcut.isWorking()
-        ? `The quick capture shortcut has not changed: ${label(shortcut.choice())}.`
-        : 'Choose another shortcut for quick capture.',
+      message,
+      detail,
+      buttons: action === undefined ? ['OK'] : ['Later', action],
+      defaultId: 0,
+      cancelId: 0,
       noLink: true,
     });
+    if (response === 1) updates.install();
+  }
+
+  function chooseShortcut(choice: string): void {
+    if (!shortcut) return;
+    const chosen = shortcut.choose(choice);
+    settings.changed();
+    // Also after a failure: the menu has already marked what was clicked.
+    updateTrayMenu();
+    if (chosen) return;
+    const label = (keys: string) => shortcutLabel(keys, process.platform);
+    void dialog
+      .showMessageBox({
+        type: 'none',
+        title: 'Notesploy',
+        message: `Another app already uses ${label(choice)}`,
+        detail: shortcut.isWorking()
+          ? `The quick capture shortcut has not changed: ${label(shortcut.choice())}.`
+          : 'Choose another shortcut for quick capture.',
+        buttons: ['OK', 'Other keys…'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      })
+      .then(({ response }) => {
+        if (response === 1) shortcutWindow.open();
+      });
   }
 
   // Said once for the same keys. The tray menu goes on saying so.
-  function reportTakenShortcut(shortcut: ShortcutSetting): void {
+  function reportTakenShortcut(): void {
     const told = readUserFile(SHORTCUT_TAKEN_FILE) ?? '';
-    const taken = shortcut.isWorking() ? '' : shortcut.choice();
+    const taken = !shortcut || shortcut.isWorking() ? '' : shortcut.choice();
     if (taken === told) return;
     writeUserFile(SHORTCUT_TAKEN_FILE, taken);
     if (taken === '') return;
     showNotification(
       'The quick capture shortcut does not work',
-      `Another app already uses ${shortcutLabel(taken, process.platform)}. Choose another one in the tray menu.`,
+      `Another app already uses ${shortcutLabel(taken, process.platform)}. Click to choose other keys.`,
+      () => shortcutWindow.open(),
     );
   }
 
@@ -1190,7 +1497,7 @@ function runDesktopApp() {
 
     Menu.setApplicationMenu(
       Menu.buildFromTemplate(
-        buildAppMenuTemplate({
+        (appMenu = buildAppMenuTemplate({
           platform: process.platform,
           isPackaged: app.isPackaged,
           appName: 'Notesploy',
@@ -1210,7 +1517,12 @@ function runDesktopApp() {
             if (isMainWindowFocused()) findBar?.open();
           },
           onOpenLink: (url) => openExternal(url),
-        }),
+          onKeyboardShortcuts: showKeyboardShortcuts,
+          onSendFeedback: sendFeedback,
+          onCheckForUpdates: isStoreInstall
+            ? undefined
+            : () => void checkForUpdates(),
+        })),
       ),
     );
     app.dock?.setIcon(getAppIcon());
@@ -1272,36 +1584,46 @@ function runDesktopApp() {
     powerMonitor.on('resume', () => mode.checkConnection());
     app.on('will-quit', () => void mode.close());
 
-    createWindow();
+    // A link that started the app is for the user to see.
+    const hidden =
+      !pendingLink && startsHidden(process.argv, process.platform, app);
+    createWindow(startUrl(), hidden);
 
-    const shortcut = createShortcutSetting({
+    const keys = createShortcutSetting({
       globalShortcut,
       onTrigger: quickCapture,
       read: () => readUserFile(SHORTCUT_FILE),
       write: (choice) => writeUserFile(SHORTCUT_FILE, choice),
     });
-    app.on('will-quit', () => shortcut.unregister());
+    shortcut = keys;
+    app.on('will-quit', () => keys.unregister());
 
-    // The tray is the way back to the app on Windows and Linux, and on macOS when the window is hidden.
-    // If it cannot be created, closing the window quits instead (see background.ts).
-    try {
-      _tray = createTray({
-        Tray,
-        Menu,
-        nativeImage,
-        iconPath: getAppIcon(),
-        menu: trayMenu(shortcut),
-      });
-      trayReady = true;
-      showOfflineStatus(mode.status());
-    } catch (error) {
-      console.error(
-        'Could not create the tray icon:',
-        error instanceof Error ? error.message : String(error),
-      );
-    }
+    void lookForTray(
+      {
+        platform: process.platform,
+        run: (command, args) =>
+          new Promise((resolve, reject) => {
+            execFile(
+              command,
+              [...args],
+              { timeout: TRAY_ANSWER_TIMEOUT_MS },
+              (error, output) => (error ? reject(error) : resolve(output)),
+            );
+          }),
+        setTimeout: (callback, ms) => setTimeout(callback, ms),
+      },
+      (hasTray, isFinal) => {
+        // An icon made before a Linux desktop was ready stays out of its tray.
+        if (hasTray || !_tray) makeTray();
+        trayReady = hasTray && _tray !== undefined;
+        showOfflineStatus(mode.status());
+        updateTrayMenu();
+        // With nothing to open it from, the window must not stay hidden.
+        if (hidden && isFinal && !trayReady && !isMac) openMainWindow();
+      },
+    );
 
-    reportTakenShortcut(shortcut);
+    reportTakenShortcut();
 
     // On OS X it's common to re-create a window when the dock icon is clicked.
     app.on('activate', () => {
@@ -1312,41 +1634,14 @@ function runDesktopApp() {
 
     startAutoUpdates({
       isPackaged: app.isPackaged,
-      isStoreInstall: process.windowsStore === true,
+      isStoreInstall,
       platform: process.platform,
       updateElectronApp,
       updateSourceType: UpdateSourceType.ElectronPublicUpdateService,
+      onDownloaded: (version) => updates.downloaded(version),
       log: console,
     });
-    startUpdateNotice({
-      isPackaged: app.isPackaged,
-      isStoreInstall: process.windowsStore === true,
-      platform: process.platform,
-      currentVersion: app.getVersion(),
-      async readReleases() {
-        const response = await session.defaultSession.fetch(RELEASES_URL, {
-          bypassCustomProtocolHandlers: true,
-          credentials: 'omit',
-          headers: { Accept: 'application/vnd.github+json' },
-          signal: AbortSignal.timeout(RELEASES_TIMEOUT_MS),
-        });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return response.json();
-      },
-      lastAnnounced: () => readUserFile(ANNOUNCED_VERSION_FILE),
-      setAnnounced: (version) => writeUserFile(ANNOUNCED_VERSION_FILE, version),
-      onChange: (found, isNews) => {
-        newVersion = found;
-        updateTrayMenu(shortcut);
-        if (!found || !isNews) return;
-        showNotification(
-          `Notesploy ${found.version} is available`,
-          'Click to open the download page. It is also in the tray menu.',
-          openNewVersion,
-        );
-      },
-      setTimeout: (callback, ms) => setTimeout(callback, ms),
-    });
+    updateNotice.start();
   });
 
   // The app keeps running in the tray when its window closes (see background.ts), so this

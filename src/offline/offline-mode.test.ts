@@ -387,6 +387,7 @@ function createWorld() {
       const onFrameOutdated = vi.fn(async () => true);
       const onRefused = vi.fn();
       const onSignedOut = vi.fn();
+      const onSynced = vi.fn();
       const onReachable = vi.fn();
       const refreshPages = vi.fn(async () => {
         await app.page.load().catch(() => {});
@@ -425,6 +426,7 @@ function createWorld() {
         onReachable,
         onFrameOutdated,
         onStatus: (status) => statuses.push(status),
+        onSynced,
         onSignedOut,
         keepCopy,
         log: () => {},
@@ -551,6 +553,7 @@ function createWorld() {
         offline,
         statuses,
         onFrameOutdated,
+        onSynced,
         onSignedOut,
         onReachable,
         onRefused,
@@ -1887,6 +1890,16 @@ describe('signing in as someone else', () => {
 });
 
 describe('the copy', () => {
+  it('tells when an update has ended, complete or not', async () => {
+    const app = await world.ready();
+    app.onSynced.mockClear();
+    expect(await app.offline.syncNow()).toBe(true);
+    expect(app.onSynced).toHaveBeenCalledTimes(1);
+    world.server.up = false;
+    expect(await app.offline.syncNow()).toBe(false);
+    expect(app.onSynced).toHaveBeenCalledTimes(2);
+  });
+
   it('can be turned off, which deletes it but no unsent change', async () => {
     const app = await world.ready();
     await app.goOffline();

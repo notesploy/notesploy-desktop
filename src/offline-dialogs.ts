@@ -202,7 +202,9 @@ export function createOfflineDialogs(deps: OfflineDialogDeps) {
     const lines: string[] = [];
     if (waiting > 0) {
       lines.push(
-        `${waiting} ${waiting === 1 ? 'change is' : 'changes are'} waiting to be sent.`,
+        waiting === 1
+          ? '1 change is waiting to be sent. It is sent while Notesploy is running.'
+          : `${waiting} changes are waiting to be sent. They are sent while Notesploy is running.`,
       );
     }
     if (attention > 0) {

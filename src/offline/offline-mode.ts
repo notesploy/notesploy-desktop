@@ -113,6 +113,8 @@ export interface OfflineModeOptions {
   /** The page asked for something that needs a connection, and stays as it is. */
   onRefused(): void;
   onStatus(status: OfflineStatus): void;
+  /** An update of the copy has ended, complete or not. */
+  onSynced?(): void;
   /** The copy was deleted because the account signed out or changed. */
   onSignedOut(): void;
   /** Whether the user wants a copy. Without one, unsent changes are still kept. */
@@ -697,6 +699,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
                 : SYNC_EVERY_UNUSED_MS,
         );
         changedMeanwhile = false;
+        options.onSynced?.();
       });
     return syncing;
   }

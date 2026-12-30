@@ -5,6 +5,8 @@ declare global {
     notesployDesktop?: {
       readonly isDesktop: true;
       readonly platform: NodeJS.Platform;
+      readonly version: string;
+      readonly settings: import('./desktop-settings').DesktopSettingsBridge;
       readonly fetchPublicSource: (
         url: string,
         kind: 'page' | 'pdf',

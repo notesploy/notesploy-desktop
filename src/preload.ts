@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import { version } from '../package.json';
 import type { SourceFetchResult, SourceKind } from './fetch-source';
 import type {
   BrowserSignInProvider,
@@ -25,11 +26,16 @@ import {
   SAVE_REFUSED_CHANNEL,
   type SavedNote,
 } from './page-bridge';
+import { createSettingsBridge } from './settings-bridge';
 import { createStatusPill } from './status-pill';
 
 contextBridge.exposeInMainWorld('notesployDesktop', {
   isDesktop: true,
   platform: process.platform,
+  version,
+  // What the Settings page shows and changes of this app. The main process checks the sender and
+  // every value again.
+  settings: createSettingsBridge(ipcRenderer),
   // Fetches a blocked public page or PDF from this machine. The main process checks the
   // sender, public-URL rules and private addresses again; the arguments are checked here first.
   fetchPublicSource: (

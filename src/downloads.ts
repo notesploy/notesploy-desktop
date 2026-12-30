@@ -67,8 +67,8 @@ export function attachDownloadHandler(options: DownloadHandlerOptions): void {
         });
       } else if (state === 'interrupted') {
         options.showNotification({
-          title: 'Download stopped',
-          body: suggested,
+          title: 'Download didn’t finish',
+          body: `${suggested}. Check your connection, then download it again.`,
         });
       }
     });
