@@ -11,6 +11,9 @@ export const KEEP_OPEN_NOTES_CHANNEL = 'notesploy:keep-open-notes';
 export const NOTIFICATION_CHANNEL = 'notesploy:notification';
 export const OFFLINE_STATUS_CHANNEL = 'notesploy:offline-status';
 export const REVIEW_CHANGES_CHANNEL = 'notesploy:review-changes';
+export const STORED_NOTE_CHANNEL = 'notesploy:stored-note';
+export const REFRESH_PAGE_CHANNEL = 'notesploy:refresh-page';
+export const SIGN_OUT_CHANNEL = 'notesploy:sign-out';
 
 export interface SavedNote {
   /** Where the save was posted to. */
@@ -26,6 +29,13 @@ export interface PageBridge {
    * answered on this computer. In doubt, the shell first finds out whether it is only this one.
    */
   requestFailed(inDoubt: boolean): Promise<boolean>;
+  /**
+   * The server is taking long to answer for a note that is being opened. Resolves to the note's
+   * page data as it is kept on this computer, if it is.
+   */
+  storedNote(address: string): Promise<string | undefined>;
+  /** What the page shows came from this computer, and the server has answered by now. */
+  refresh(): void;
   /** The note has moved on. Resolves true when the same save will now be kept on this computer. */
   saveRefused(): Promise<boolean>;
   noteSaved(saved: SavedNote): void;
@@ -34,7 +44,13 @@ export interface PageBridge {
    * instead, if any of them has a newer version that the user has not seen (open-notes.ts).
    */
   keepOpenNotes(page: string, notes: OpenNote[]): Promise<string | undefined>;
-  notify(title: string, body: string): void;
+  /** `path` is the page that a click on the notification opens. */
+  notify(title: string, body: string, path?: string): void;
+  /**
+   * The user wants to sign out, which hides what has not been sent. Resolves to the answer for the
+   * page when they stay after all, and to nothing when the sign-out may go on.
+   */
+  signOut(): Promise<string | undefined>;
 }
 
 /**
@@ -47,9 +63,13 @@ export interface PageBridge {
  * headers are explained in responder.ts.
  */
 export function installPageBridge(bridge: PageBridge): void {
-  const READ_TIMEOUT_MS = 6_000;
+  // Then the shell asks Notesploy whether it is there. This request goes on meanwhile.
+  const READ_TIMEOUT_MS = 2_000;
+  // So much later, a note that is on this computer is shown from there.
+  const STORED_NOTE_AFTER_MS = 1_000;
   const SAVE_TIMEOUT_MS = 15_000;
   const TRIED_HEADER = 'x-notesploy-tried';
+  const FROM_HEADER = 'x-notesploy-from';
   const KEPT_HEADER = 'x-notesploy-kept';
   const NOTE_PAGE = /\/(?:t|threads)\/[^/]+\.data$/;
   const OPEN_EDITOR = '.rich-note-editor-content[contenteditable="true"]';
@@ -65,9 +85,10 @@ export function installPageBridge(bridge: PageBridge): void {
   // somebody's change.
   const sent = new Map<string, { hash: string; revision: number }[]>();
   // What this page has last saved of each note. `keptAt` is set while only this computer has it.
+  // `over` is the text that the page had read by then: once it reads another, that one is newer.
   const saved = new Map<
     string,
-    { text: string; revision: number; keptAt?: number }
+    { text: string; revision: number; over?: string; keptAt?: number }
   >();
   let leaving = false;
   window.addEventListener('beforeunload', (event) => {
@@ -87,8 +108,11 @@ export function installPageBridge(bridge: PageBridge): void {
     isData: boolean;
     /** The data of a note's page. */
     isNotePage?: boolean;
+    /** The address of a note that is not on screen yet. */
+    opens?: string;
     /** A note edit or a capture: whatever goes wrong, the text must not be lost. */
     isSave: boolean;
+    isSignOut?: boolean;
     timeout: number;
     signal: AbortSignal | null | undefined;
     send(tried?: string): Promise<Response>;
@@ -116,18 +140,37 @@ export function installPageBridge(bridge: PageBridge): void {
 
     const method = (init?.method ?? request?.method ?? 'GET').toUpperCase();
     const signal = init?.signal ?? request?.signal;
+    // The hash of the version that a note edit began with.
+    let from: string | undefined;
     // A Request can be used once, so every try gets its own.
     const send = (tried?: string) => {
       const again = request ? request.clone() : input;
-      if (tried === undefined) return nativeFetch(again, init);
+      if (tried === undefined && from === undefined) {
+        return nativeFetch(again, init);
+      }
       const headers = new Headers(init?.headers ?? request?.headers);
-      headers.set(TRIED_HEADER, tried);
+      if (tried !== undefined) headers.set(TRIED_HEADER, tried);
+      if (from !== undefined) headers.set(FROM_HEADER, from);
       return nativeFetch(again, { ...init, headers });
     };
     if (method === 'GET') {
       const timeout = isData ? READ_TIMEOUT_MS : 0;
       const isNotePage = NOTE_PAGE.test(url.pathname);
-      return { isData, isNotePage, isSave: false, timeout, signal, send };
+      // The data of a note that is already shown is never replaced by an older version.
+      const shown = `${new URL(window.location.href).pathname}.data`;
+      const opens =
+        isNotePage && url.pathname !== shown
+          ? url.pathname + url.search
+          : undefined;
+      return {
+        isData,
+        isNotePage,
+        opens,
+        isSave: false,
+        timeout,
+        signal,
+        send,
+      };
     }
     if (method !== 'POST' || !isData) return undefined;
 
@@ -148,12 +191,21 @@ export function installPageBridge(bridge: PageBridge): void {
     const noteId = form.get('noteId');
     const intent = form.get('intent');
     if (intent !== 'note' || !noteId) {
-      return { isData, isSave: intent === 'capture', timeout: 0, signal, send };
+      return {
+        isData,
+        isSave: intent === 'capture',
+        isSignOut: intent === 'signout',
+        timeout: 0,
+        signal,
+        send,
+      };
     }
     const text = form.get('text') ?? '';
     const revision = Number(form.get('expectedRevision'));
     // Not available on a plain http address, which only a development run can have.
     const own = crypto.subtle ? await hash(text) : '';
+    const shown = shownNote(noteId);
+    if (own && shown) from = await hash(shown.text);
     const before = (sent.get(noteId) ?? []).filter((one) => one.hash !== own);
     const all = own ? [...before, { hash: own, revision }] : before;
     sent.set(noteId, all.slice(-TEXTS_REMEMBERED));
@@ -177,10 +229,9 @@ export function installPageBridge(bridge: PageBridge): void {
     };
   }
 
-  /** The version of a note that its editor began with, or that this page has saved since. */
-  function shownNote(noteId: string) {
-    let shown: { text: string; revision: number } | undefined =
-      saved.get(noteId);
+  /** The latest version of a note that this page has read. */
+  function readNote(noteId: string) {
+    let latest: { text: string; revision: number } | undefined;
     const { __reactRouterDataRouter: router } = window as {
       __reactRouterDataRouter?: { state?: { loaderData?: object } };
     };
@@ -189,9 +240,35 @@ export function installPageBridge(bridge: PageBridge): void {
       if (!Array.isArray(notes)) continue;
       const read = notes.find((note) => note?.id === noteId);
       if (typeof read?.text !== 'string') continue;
-      if (!shown || read.revision > shown.revision) shown = read;
+      if (!latest || read.revision > latest.revision) latest = read;
     }
-    return shown;
+    return latest;
+  }
+
+  // An editor saves once more when its note is left, and by then the router has forgotten the note.
+  const lastShown = new Map<string, { text: string; revision: number }>();
+  document.addEventListener(
+    'beforeinput',
+    ({ target }) => {
+      const noteId =
+        target instanceof Element &&
+        target.closest('[data-note-id]')?.getAttribute('data-note-id');
+      const shown = noteId ? shownNote(noteId) : undefined;
+      if (noteId && shown) lastShown.set(noteId, shown);
+    },
+    true,
+  );
+
+  /** The version of a note that its editor began with, or that this page has saved since. */
+  function shownNote(noteId: string) {
+    const read = readNote(noteId);
+    const own = saved.get(noteId);
+    if (!read || !own) return read ?? own ?? lastShown.get(noteId);
+    const isNewer =
+      read.revision > own.revision ||
+      // What is kept on this computer does not raise the revision, in another window either.
+      (read.revision === own.revision && read.text !== own.over);
+    return isNewer ? read : own;
   }
 
   function openNotes(): OpenNote[] {
@@ -271,19 +348,66 @@ export function installPageBridge(bridge: PageBridge): void {
   window.fetch = async function fetch(input, init) {
     const kind = await repeatable(input, init);
     if (!kind) return nativeFetch(input, init);
+    if (kind.isSignOut) {
+      const stay = await bridge.signOut().catch(() => undefined);
+      if (stay !== undefined) {
+        const headers = {
+          'content-type': 'text/x-script; charset=utf-8',
+          'x-remix-response': 'yes',
+        };
+        return new Response(stay, { status: 200, headers });
+      }
+    }
     const response = await answerFor(kind);
     if (kind.isNotePage) return keepOpen(response);
     // Any other success is a way to the sign-in page.
     if (!kind.note || response.status !== 200) return response;
     const { noteId, text, revision } = kind.note;
+    const over = readNote(noteId)?.text;
     if (response.headers.has(KEPT_HEADER)) {
-      saved.set(noteId, { text, revision: revision - 1, keptAt: Date.now() });
+      saved.set(noteId, {
+        text,
+        revision: revision - 1,
+        over,
+        keptAt: Date.now(),
+      });
     } else {
-      saved.set(noteId, { text, revision });
+      saved.set(noteId, { text, revision, over });
       bridge.noteSaved(kind.note);
     }
     return response;
   };
+
+  /** Never resolves when the note is not on this computer: then everybody goes on waiting. */
+  async function storedNote(address: string): Promise<Response> {
+    await new Promise((resolve) => setTimeout(resolve, STORED_NOTE_AFTER_MS));
+    const page = await bridge.storedNote(address).catch(() => undefined);
+    if (page === undefined) return new Promise(() => {});
+    return new Response(page, {
+      status: 200,
+      headers: {
+        'content-type': 'text/x-script; charset=utf-8',
+        'x-remix-response': 'yes',
+      },
+    });
+  }
+
+  /**
+   * The page shows a note from this computer while the server is still being waited for. Whatever
+   * comes of that, the page learns of it: from a new reading, or from the shell going offline.
+   */
+  async function settleLater(
+    kind: Repeatable,
+    first: Promise<Response>,
+    lost: Promise<boolean>,
+  ): Promise<void> {
+    // The request may still fail later. Its result no longer matters.
+    first.catch(() => {});
+    if (await lost) return;
+    const { response } = await outcomeOf(first, 0);
+    if (response && isAnswer(kind, response)) bridge.refresh();
+    else if (!leaving) await bridge.requestFailed(response !== undefined);
+  }
 
   async function answerFor(kind: Repeatable): Promise<Response> {
     const { send, signal, note, earlier } = kind;
@@ -297,7 +421,18 @@ export function installPageBridge(bridge: PageBridge): void {
         () => false,
         () => false,
       );
-      if (await Promise.race([failed(true), arrived])) {
+      const lost = failed(true);
+      const next = await Promise.race([
+        lost.then((isLost) => isLost || arrived),
+        arrived,
+        ...(kind.opens === undefined ? [] : [storedNote(kind.opens)]),
+      ]);
+      if (next instanceof Response) {
+        // Fails only when the page has given the request up.
+        void settleLater(kind, first, lost).catch(() => {});
+        return next;
+      }
+      if (next) {
         first.catch(() => {});
         return send(earlier ?? '');
       }
@@ -332,13 +467,43 @@ export function installPageBridge(bridge: PageBridge): void {
     return response ?? first;
   }
 
+  /** The page says here where a click on its notification leads. */
+  const hasPath = (options?: NotificationOptions) =>
+    typeof options?.data?.path === 'string';
+
+  function notify(title: string, options?: NotificationOptions): void {
+    const text = [String(title), String(options?.body ?? '')] as const;
+    if (hasPath(options)) bridge.notify(...text, options?.data.path);
+    else bridge.notify(...text);
+  }
+
   // Electron has no notifications from service workers, which is what the web app uses.
   const registration = window.ServiceWorkerRegistration?.prototype;
   if (registration) {
     registration.showNotification = function showNotification(title, options) {
-      bridge.notify(String(title), String(options?.body ?? ''));
+      notify(title, options);
       return Promise.resolve();
     };
+  }
+
+  // One that says where a click leads is the shell's, too: it can bring its window to the front.
+  const NativeNotification = window.Notification;
+  if (NativeNotification) {
+    window.Notification = new Proxy(NativeNotification, {
+      construct(native, [title, options]: [string, NotificationOptions?]) {
+        if (!hasPath(options) || native.permission !== 'granted') {
+          return new native(title, options);
+        }
+        notify(title, options);
+        // The page may listen to it or close it, as with any other.
+        return Object.assign(new EventTarget(), {
+          title: String(title),
+          body: String(options?.body ?? ''),
+          data: options?.data,
+          close() {},
+        });
+      },
+    });
   }
 }
 
@@ -356,15 +521,24 @@ export function parseSavedNote(value: unknown): SavedNote | undefined {
 export interface NotificationRequest {
   title: string;
   body: string;
+  /** Not checked yet: it may be any address inside Notesploy, or none at all. */
+  path?: string;
 }
+
+const MAX_PATH_LENGTH = 512;
 
 /** Checks a notification from the page and keeps it to a sensible length. */
 export function parseNotification(
   value: unknown,
 ): NotificationRequest | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
-  const { title, body } = value as { title?: unknown; body?: unknown };
+  const { title, body, path } = value as Record<string, unknown>;
   if (typeof title !== 'string' || typeof body !== 'string') return undefined;
   if (title.trim() === '') return undefined;
-  return { title: title.slice(0, 100), body: body.slice(0, 300) };
+  const request = { title: title.slice(0, 100), body: body.slice(0, 300) };
+  const isPath =
+    typeof path === 'string' &&
+    path.length <= MAX_PATH_LENGTH &&
+    /^\/(?![/\\])/.test(path);
+  return isPath ? { ...request, path } : request;
 }

@@ -1,9 +1,10 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import {
   CHECK_EVERY_MS,
-  findNewVersion,
+  createUpdateNotice,
+  findNewestVersion,
   FIRST_CHECK_MS,
-  startUpdateNotice,
   type UpdateNoticeOptions,
 } from './update-notice';
 
@@ -14,10 +15,16 @@ const release = (tag_name: string, more: object = {}) => ({
   html_url: 'https://evil.example/',
   ...more,
 });
-const page = (tag: string) =>
-  `https://github.com/notesploy/notesploy-desktop/releases/tag/${tag}`;
+const RELEASES = 'https://github.com/notesploy/notesploy-desktop/releases';
+const page = (tag: string) => `${RELEASES}/tag/${tag}`;
 
-describe('findNewVersion', () => {
+/** What has to be installed by hand. */
+function findNewVersion(...args: Parameters<typeof findNewestVersion>) {
+  const newest = findNewestVersion(...args);
+  return newest?.installsItself ? undefined : newest;
+}
+
+describe('findNewestVersion', () => {
   it('offers a newer alpha to someone on an alpha', () => {
     const releases = ['v0.9.0-alpha.2', 'v0.9.0-alpha.3', 'v0.9.0-alpha.1'];
     expect(
@@ -26,7 +33,60 @@ describe('findNewVersion', () => {
         '0.9.0-alpha.2',
         'win32',
       ),
-    ).toEqual({ version: '0.9.0-alpha.3', url: page('v0.9.0-alpha.3') });
+    ).toMatchObject({
+      version: '0.9.0-alpha.3',
+      url: page('v0.9.0-alpha.3'),
+      isFile: false,
+    });
+  });
+
+  it('leads to the file for this computer when the release has it', () => {
+    const tag = 'v0.9.0-beta.1';
+    const assets = [
+      'RELEASES',
+      'Notesploy-Setup.exe',
+      'Notesploy-0.9.0-beta.1-arm64.dmg',
+      'notesploy_0.9.0.beta.1_amd64.deb',
+    ].map((name) => ({
+      name,
+      state: 'uploaded',
+      browser_download_url: 'https://evil.example/',
+    }));
+    const offered = (
+      platform: NodeJS.Platform,
+      arch: string,
+      files: unknown = assets,
+    ) => {
+      const releases = [release(tag, { assets: files })];
+      const found = findNewVersion(releases, '0.9.0-alpha.4', platform, arch);
+      return [found?.isFile, found?.url.replace(`${RELEASES}/`, '')];
+    };
+    expect(offered('win32', 'x64')).toEqual([
+      true,
+      `download/${tag}/Notesploy-Setup.exe`,
+    ]);
+    expect(offered('darwin', 'arm64')).toEqual([
+      true,
+      `download/${tag}/Notesploy-0.9.0-beta.1-arm64.dmg`,
+    ]);
+    // There is no file for these, or more than one.
+    const releasePage = [false, `tag/${tag}`];
+    expect(offered('darwin', 'x64')).toEqual(releasePage);
+    expect(offered('linux', 'x64')).toEqual(releasePage);
+    for (const files of [
+      [],
+      'Notesploy-Setup.exe',
+      [null, { name: 'Notesploy-Setup.exe', state: 'starter' }],
+    ]) {
+      expect(offered('win32', 'x64', files)).toEqual(releasePage);
+    }
+  });
+
+  it('expects the file names that the build gives them', () => {
+    const config = readFileSync('forge.config.mts', 'utf8');
+    expect(config).toContain("setupExe: 'Notesploy-Setup.exe'");
+    // With a name of its own, the file would have no version in it.
+    expect(config).toMatch(/new MakerDMG\(\{ icon: [^,]+, format: 'ULFO' \}/);
   });
 
   it.each([
@@ -58,6 +118,9 @@ describe('findNewVersion', () => {
   it('leaves finished versions on Windows to the auto-updater', () => {
     const finished = [release('v0.9.0'), release('v0.9.0-alpha.4')];
     expect(findNewVersion(finished, '0.9.0-alpha.3', 'win32')).toBeUndefined();
+    expect(findNewestVersion(finished, '0.9.0-alpha.3', 'win32')).toMatchObject(
+      { version: '0.9.0', installsItself: true },
+    );
     expect(findNewVersion(finished, '0.9.0-alpha.3', 'darwin')?.version).toBe(
       '0.9.0',
     );
@@ -116,23 +179,28 @@ function setUp(overrides: Partial<UpdateNoticeOptions> = {}) {
   };
 }
 
-describe('startUpdateNotice', () => {
+describe('createUpdateNotice', () => {
   it.each([{ isPackaged: false }, { isStoreInstall: true }])(
     'does not check with %o',
     (overrides) => {
       const { options, timers } = setUp(overrides);
-      expect(startUpdateNotice(options)).toBe(false);
+      expect(createUpdateNotice(options).start()).toBe(false);
       expect(timers).toHaveLength(0);
     },
   );
 
   it('announces a version once and goes on checking', async () => {
     const { options, readReleases, onChange, next } = setUp();
-    expect(startUpdateNotice(options)).toBe(true);
+    expect(createUpdateNotice(options).start()).toBe(true);
     readReleases.mockResolvedValue([release('v0.9.0-alpha.4')]);
-    const four = { version: '0.9.0-alpha.4', url: page('v0.9.0-alpha.4') };
     expect(await next()).toBe(FIRST_CHECK_MS);
-    expect(onChange).toHaveBeenLastCalledWith(four, true);
+    expect(onChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        version: '0.9.0-alpha.4',
+        url: page('v0.9.0-alpha.4'),
+      }),
+      true,
+    );
     expect(await next()).toBe(CHECK_EVERY_MS);
     expect(onChange).toHaveBeenCalledTimes(1);
     readReleases.mockResolvedValue([release('v0.9.0-alpha.5')]);
@@ -146,7 +214,7 @@ describe('startUpdateNotice', () => {
       lastAnnounced: () => '0.9.0-alpha.4',
     });
     readReleases.mockResolvedValue([release('v0.9.0-alpha.4')]);
-    startUpdateNotice(options);
+    createUpdateNotice(options).start();
     await next();
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange.mock.lastCall?.[1]).toBe(false);
@@ -155,7 +223,7 @@ describe('startUpdateNotice', () => {
   it('takes the offer back when the release is gone, but not when offline', async () => {
     const { options, readReleases, onChange, next } = setUp();
     readReleases.mockResolvedValue([release('v0.9.0-alpha.4')]);
-    startUpdateNotice(options);
+    createUpdateNotice(options).start();
     await next();
     readReleases.mockRejectedValueOnce(new TypeError('offline'));
     await next();
@@ -163,5 +231,22 @@ describe('startUpdateNotice', () => {
     readReleases.mockResolvedValue([]);
     await next();
     expect(onChange).toHaveBeenLastCalledWith(undefined, false);
+  });
+
+  it('answers at once when the user asks, without announcing it as well', async () => {
+    const { options, readReleases, onChange, next } = setUp();
+    const notice = createUpdateNotice(options);
+    notice.start();
+    expect(await notice.checkNow()).toBeUndefined();
+    expect(onChange).not.toHaveBeenCalled();
+    readReleases.mockResolvedValue([release('v0.9.0-alpha.4')]);
+    expect(await notice.checkNow()).toMatchObject({ version: '0.9.0-alpha.4' });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange.mock.lastCall?.[1]).toBe(false);
+    // Nor later.
+    await next();
+    expect(onChange).toHaveBeenCalledTimes(1);
+    readReleases.mockRejectedValueOnce(new TypeError('offline'));
+    await expect(notice.checkNow()).rejects.toThrow('offline');
   });
 });

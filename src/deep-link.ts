@@ -14,12 +14,13 @@ const AUTH_CODE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const OPEN_PREFIXES = [
   '/library',
   '/threads/',
-  '/spaces',
   '/share',
   '/settings',
   '/bookmarks',
-  '/rediscover',
-  '/search',
+  '/guides',
+  '/ask',
+  '/flashcards',
+  '/follows',
 ];
 
 export type DeepLink =
@@ -61,7 +62,8 @@ export function isAllowedAppPath(value: unknown): value is string {
 // every query on any other destination, is dropped.
 const OPEN_QUERY_PARAMS: ReadonlyMap<string, readonly string[]> = new Map([
   ['/share', ['url', 'text', 'title']],
-  ['/search', ['q']],
+  // The browser comes back here after a payment (section=plan&upgraded=1).
+  ['/settings', ['section', 'upgraded']],
 ]);
 
 /**

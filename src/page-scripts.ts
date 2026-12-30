@@ -61,6 +61,37 @@ export function navigateScript(path: string, waitMs = 5_000): string {
   );
 }
 
+// How long the app waits for that when the page is about to go: to quit, to close or to load again.
+export const LEAVE_WITHIN_MS = 4_000;
+
+// The page has to give up well before that, or its answer comes too late and it counts as hung. The
+// clock of a page that nobody sees ticks only once a second.
+const PAGE_GIVES_UP_MS = LEAVE_WITHIN_MS - 1_500;
+
+// A page without the web app's router has nothing that could save by itself.
+const SAVE_NOW = `(async () => {
+  const router = window.__reactRouterDataRouter;${SAVED}
+  try {
+    if (isSaved()) return 'saved';
+    if (!router?.state?.fetchers) return 'unsaved';
+    return (await saveAll(${PAGE_GIVES_UP_MS})) ? 'saved' : 'unsaved';
+  } catch {
+    return 'unsaved';
+  }
+})()`;
+
+/** 'silent' is a page that hangs or is gone. There is nothing to be had from it. */
+export type SaveResult = 'saved' | 'unsaved' | 'silent';
+
+/** Has the page save what is not saved yet, and says how that went. Never takes longer than this. */
+export async function saveInPage(
+  target: ScriptTarget,
+  limitMs = LEAVE_WITHIN_MS,
+): Promise<SaveResult> {
+  const result = await answerFrom(target, SAVE_NOW, limitMs);
+  return result === 'saved' || result === 'unsaved' ? result : 'silent';
+}
+
 const REFRESH = `
   // Tells the web app that the pages it has in memory are old.
   const age = () => window.dispatchEvent(new Event('focus'));
@@ -78,6 +109,7 @@ const REFRESH = `
     if (!isSaved()) await saveAll(${SAVE_WITHIN_MS});
     if (isEditing()) return refreshLater();
     age();
+    if (keepsLists && document.querySelector('[data-loses-pages]')) return;
     await router.revalidate();
     // Opened while the data was on its way, so the editor does not show it (open-notes.ts).
     if (isEditing()) refreshLater();
@@ -88,10 +120,14 @@ const REFRESH = `
  * Reads the page's data again without losing what the user is doing. An open editor would not
  * show it. So while someone is editing, this only leaves word to do it once they have finished.
  */
-export function refreshScript(waitMs = 5_000): string {
+export function refreshScript({
+  waitMs = 5_000,
+  /** A list that was made longer by scrolling would jump back to its start, so it stays. */
+  keepsLists = false,
+} = {}): string {
   return withRouter(
     waitMs,
-    `${SAVED}${REFRESH}
+    `const keepsLists = ${keepsLists};${SAVED}${REFRESH}
     if (isEditing()) {
       age();
       refreshLater();
@@ -106,7 +142,7 @@ export function refreshScript(waitMs = 5_000): string {
 export function refreshAfterEditingScript(waitMs = 5_000): string {
   return withRouter(
     waitMs,
-    `${SAVED}${REFRESH}
+    `const keepsLists = false;${SAVED}${REFRESH}
     if (isEditing()) refreshLater();
     return true;`,
   );
@@ -144,17 +180,24 @@ export async function runInPage(
   script: string,
   limitMs = 20_000,
 ): Promise<boolean> {
+  return (await answerFrom(target, script, limitMs)) === true;
+}
+
+async function answerFrom(
+  target: ScriptTarget,
+  script: string,
+  limitMs: number,
+): Promise<unknown> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const result = await Promise.race([
+    return await Promise.race([
       target.executeJavaScript(script),
       new Promise((resolve) => {
-        timer = setTimeout(() => resolve(false), limitMs);
+        timer = setTimeout(resolve, limitMs);
       }),
     ]);
-    return result === true;
   } catch {
-    return false;
+    return undefined;
   } finally {
     clearTimeout(timer);
   }

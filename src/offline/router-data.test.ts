@@ -3,6 +3,7 @@ import {
   encodeActionData,
   encodeRouteData,
   findPaths,
+  findTitle,
   hasNote,
   isUnusableData,
   renameRoute,
@@ -344,6 +345,24 @@ describe('isUnusableData', () => {
       expect(isUnusableData(body)).toBe(true);
     }
     expect(isUnusableData(SPACE_PAGE.slice(0, -20))).toBe(true);
+  });
+});
+
+describe('findTitle', () => {
+  it('finds the title of the note, also when its text is the same', () => {
+    const page = (title: string) =>
+      encodeRouteData('routes/library.thread', {
+        title: 'Not this one',
+        thread: {
+          id: 't',
+          title,
+          notes: [{ id: 'n', title: 'Nor this', text: 'Tea', revision: 1 }],
+        },
+      });
+    expect(findTitle(page('Tea'))).toBe('Tea');
+    expect(findTitle(page(' '))).toBeUndefined();
+    expect(findTitle(encodeRouteData('routes/library', {}))).toBeUndefined();
+    for (const body of NOT_PAGES) expect(findTitle(body)).toBeUndefined();
   });
 });
 

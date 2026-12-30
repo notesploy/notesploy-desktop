@@ -5,7 +5,8 @@ import { isAllowedOrigin } from './security';
 
 const UUID =
   '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
-// Collections, spaces, guides and chats. A generated space is named 'category-<uuid>'.
+// Collections, spaces, guides, chats and saved pages. A generated space is named 'category-<uuid>',
+// and '/bookmarks/clean-up' has a word in its place.
 const ID = '[a-z0-9_-]{1,64}';
 
 // The signed-in workspace pages, as in the web app's routes. Sign-in, sharing, invitation and
@@ -19,7 +20,7 @@ const WORKSPACE_PATHS = [
   `/(?:guides|ask)(?:/${ID})?`,
   '/flashcards',
   '/follows',
-  '/bookmarks',
+  `/bookmarks(?:/${ID})?`,
   '/settings(?:/help|/import)?',
 ];
 const WORKSPACE_PATTERN = new RegExp(`^(?:${WORKSPACE_PATHS.join('|')})$`, 'i');

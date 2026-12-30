@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   IS_WEB_APP,
+  LEAVE_WITHIN_MS,
   navigateScript,
   NOTHING_TYPED,
   refreshAfterEditingScript,
   refreshScript,
   runInPage,
+  saveInPage,
 } from './page-scripts';
 
 /** A page of the web app with a note editor, and the scripts run in it as Electron would. */
@@ -28,8 +30,12 @@ function page(router?: object) {
       return false;
     },
   };
+  const list = { isLong: false };
   const document = {
-    querySelector: () => (editor.isOpen ? {} : null),
+    querySelector: (selector: string) =>
+      (selector === '[data-loses-pages]' ? list.isLong : editor.isOpen)
+        ? {}
+        : null,
     querySelectorAll: () => [] as object[],
     activeElement: { blur: editor.blur },
   };
@@ -37,6 +43,7 @@ function page(router?: object) {
     window,
     document,
     editor,
+    list,
     events,
     executeJavaScript: async (code: string): Promise<unknown> =>
       new Function('window', 'document', `return ${code}`)(window, document),
@@ -106,6 +113,87 @@ describe('page scripts', () => {
     });
   });
 
+  describe('saving before the page goes', () => {
+    it('answers at once when there is nothing to save', async () => {
+      const target = page(ready({}));
+      expect(await saveInPage(target)).toBe('saved');
+      expect(target.events).toEqual(['beforeunload']);
+    });
+
+    it('waits until the last words are saved', async () => {
+      const router = ready({});
+      const target = page(router);
+      target.editor.unsaved = 1;
+      target.editor.save = () => {
+        router.state.fetchers.set('save', { state: 'submitting' });
+        setTimeout(
+          () => router.state.fetchers.set('save', { state: 'idle' }),
+          150,
+        );
+      };
+      const before = Date.now();
+      expect(await saveInPage(target)).toBe('saved');
+      expect(Date.now() - before).toBeGreaterThanOrEqual(140);
+    });
+
+    it('does not wait for a save that will not come', async () => {
+      const target = page(ready({}));
+      target.editor.unsaved = Infinity;
+      expect(await saveInPage(target)).toBe('unsaved');
+    });
+
+    it('gives up on a slow save within three seconds', async () => {
+      vi.useFakeTimers();
+      const router = ready({});
+      router.state.fetchers.set('save', { state: 'submitting' });
+      const target = page(router);
+      target.editor.unsaved = Infinity;
+      const result = saveInPage(target);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await result).toBe('unsaved');
+    });
+
+    it('has the answer of a hidden page in time, whose clock ticks once a second', async () => {
+      vi.useFakeTimers();
+      const real = setTimeout;
+      vi.stubGlobal('setTimeout', (run: () => void, ms = 0) =>
+        // Only what the page waits for. The limit of the app is a round number of seconds, too.
+        real(run, ms >= LEAVE_WITHIN_MS ? ms : Math.ceil(ms / 1_000) * 1_000),
+      );
+      const router = ready({});
+      router.state.fetchers.set('save', { state: 'submitting' });
+      const target = page(router);
+      target.editor.unsaved = Infinity;
+      const result = saveInPage(target);
+      await vi.advanceTimersByTimeAsync(LEAVE_WITHIN_MS);
+      vi.unstubAllGlobals();
+      expect(await result).toBe('unsaved');
+    });
+
+    it('cannot save a page that is not the web app’s', async () => {
+      const target = page();
+      expect(await saveInPage(target)).toBe('saved');
+      target.editor.unsaved = Infinity;
+      expect(await saveInPage(target)).toBe('unsaved');
+    });
+
+    it('waits no longer than that for a page that hangs', async () => {
+      vi.useFakeTimers();
+      const result = saveInPage({
+        executeJavaScript: () => new Promise(() => {}),
+      });
+      await vi.advanceTimersByTimeAsync(LEAVE_WITHIN_MS);
+      expect(await result).toBe('silent');
+    });
+
+    it('takes a page that is gone for silent', async () => {
+      const gone = {
+        executeJavaScript: () => Promise.reject(new Error('gone')),
+      };
+      expect(await saveInPage(gone)).toBe('silent');
+    });
+  });
+
   describe('refreshing', () => {
     const setup = () => {
       const revalidate = vi.fn(async () => {});
@@ -119,6 +207,22 @@ describe('page scripts', () => {
       });
       expect(await runInPage(target, refreshScript())).toBe(true);
       expect(target.events).toEqual(['beforeunload', 'focus', 'read']);
+    });
+
+    it('can leave a list alone that the user has scrolled far into', async () => {
+      const { revalidate, target } = setup();
+      const script = refreshScript({ keepsLists: true });
+      target.list.isLong = true;
+      expect(await runInPage(target, script)).toBe(true);
+      expect(revalidate).not.toHaveBeenCalled();
+      // The web app still hears that it is out of date.
+      expect(target.events).toContain('focus');
+      await runInPage(target, refreshScript());
+      expect(revalidate).toHaveBeenCalledTimes(1);
+
+      target.list.isLong = false;
+      await runInPage(target, script);
+      expect(revalidate).toHaveBeenCalledTimes(2);
     });
 
     it('is made again when the editor was opened while the data was on its way', async () => {

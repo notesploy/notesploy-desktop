@@ -1,10 +1,16 @@
 import type { OfflineMode } from './offline/offline-mode';
-import type { NoteEdit, OutboxItem } from './offline/outbox';
-import { OFFLINE_MESSAGE } from './offline/responder';
-import { NOTE_GONE } from './offline/sender';
+import { messageFor, OFFLINE_MESSAGE } from './offline/responder';
+import {
+  createChangesDeck,
+  createKeptDeck,
+  type ChangesDeckDeps,
+  type Deck,
+} from './review-deck';
 
-// The two native dialogs of the offline copy: what is kept on this computer, and changes that
-// need a decision. Electron-free; main.ts passes the message box in.
+// The native dialogs of the offline copy: what is kept on this computer, what has not been sent,
+// and the question before a sign-out. Changes that need a decision have a window of their own
+// (review-window.ts); only when it cannot be made are they asked about here. Electron-free; main.ts
+// passes the message box in.
 
 export interface MessageBox {
   message: string;
@@ -15,24 +21,34 @@ export interface MessageBox {
 }
 
 export interface OfflineDialogDeps {
-  offline: Pick<
-    OfflineMode,
-    | 'attention'
-    | 'discard'
-    | 'keepOther'
-    | 'keepsCopy'
-    | 'setKeepCopy'
-    | 'status'
-    | 'summary'
-    | 'tryAgain'
-    | 'updateNow'
-    | 'useMine'
-  >;
+  offline: ChangesDeckDeps['offline'] &
+    Pick<
+      OfflineMode,
+      | 'keepsCopy'
+      | 'kept'
+      | 'reconnect'
+      | 'setKeepCopy'
+      | 'signingOut'
+      | 'summary'
+      | 'tryNow'
+      | 'updateNow'
+    >;
   /** Resolves to the index of the chosen button. */
   ask(box: MessageBox): Promise<number>;
-  copyText(text: string): void;
+  /** Shows the review window. Resolves to false when there is none. */
+  showDeck(deck: Deck): Promise<boolean>;
+  /** Rejects when the clipboard does not take it. */
+  copyText(text: string): Promise<void>;
+  /** Whether the main window is the one in use. */
+  isFocused(): boolean;
+  notify(title: string, body: string): void;
   now(): number;
 }
+
+// How long somebody waits for an answer before they are told how it is.
+const CONNECT_WITHIN_MS = 8_000;
+const SEND_WITHIN_MS = 20_000;
+const SEND_BEFORE_SIGN_OUT_MS = 3_000;
 
 const EXCERPT_LENGTH = 280;
 // How much of the common text is shown before the first difference.
@@ -83,9 +99,16 @@ export function formatAge(ms: number): string {
   return `${days} ${days === 1 ? 'day' : 'days'} ago`;
 }
 
-function captureText(item: Extract<OutboxItem, { kind: 'capture' }>): string {
-  return item.body.pastedText ?? item.body.sourceUrl ?? '';
+/** For example "8 minutes" or "2 hours", never less than a minute. */
+export function formatWait(ms: number): string {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  if (minutes < 60) return minutes === 1 ? 'a minute' : `${minutes} minutes`;
+  const hours = Math.round(minutes / 60);
+  return hours === 1 ? 'an hour' : `${hours} hours`;
 }
+
+const changes = (count: number) =>
+  `${count} ${count === 1 ? 'change' : 'changes'}`;
 
 export function createOfflineDialogs(deps: OfflineDialogDeps) {
   const { offline, ask } = deps;
@@ -106,185 +129,368 @@ export function createOfflineDialogs(deps: OfflineDialogDeps) {
     await ask({ message, detail, buttons: ['OK'], defaultId: 0, cancelId: 0 });
   }
 
-  /** The user's text goes to the clipboard first, in case that was the wrong button. */
-  async function giveUp(item: NoteEdit): Promise<void> {
-    deps.copyText(item.text);
-    await offline.discard(item.id);
-    await tell('Your version is on the clipboard.');
+  /** Whether the user chose the second button. The first one changes nothing. */
+  async function confirm(
+    message: string,
+    detail: string,
+    [stay, go]: [stay: string, go: string],
+  ): Promise<boolean> {
+    const buttons = [stay, go];
+    const box = { message, detail, buttons, defaultId: 0, cancelId: 0 };
+    return (await ask(box)) === 1;
   }
 
-  async function reviewConflict(item: NoteEdit): Promise<void> {
-    let shown = item;
-    for (;;) {
-      const [mine, other] = excerptsOfBoth(shown.text, shown.otherText ?? '');
-      const choice = await ask({
-        message:
-          shown === item
-            ? (item.reason ?? 'This note was also changed somewhere else.')
-            : 'The other version has changed again. Please have another look.',
-        detail: [`Your version:\n${mine}`, `The other version:\n${other}`].join(
-          '\n\n',
-        ),
-        buttons: ['Decide later', 'Use my version', 'Keep the other version'],
-        defaultId: 0,
-        cancelId: 0,
-      });
-      if (choice === 2) {
-        if (await offline.keepOther(shown.id)) {
-          deps.copyText(shown.text);
-          return tell('Your version is on the clipboard.');
+  /** The review window without the window. A box cannot show the whole texts, but it can ask. */
+  async function reviewInBoxes(deck: Deck): Promise<void> {
+    const ids = deck.ids();
+    let said = '';
+    for (const [index, first] of ids.entries()) {
+      const isLast = index === ids.length - 1;
+      for (;;) {
+        const id = deck.latest(first);
+        const question = id && (await deck.question(id));
+        if (!id || !question) break;
+        const { heading, detail, panes, buttons, leave } = question;
+        const [one, other] = panes;
+        const texts = other
+          ? excerptsOfBoth(one.text, other.text)
+          : [excerpt(one.text)];
+        const isCut = panes.some(({ text }, at) => text.trim() !== texts[at]);
+        // Something that can only be read can at least be copied.
+        const copies = buttons.length === 0 ? panes : [];
+        const answers = [
+          ...buttons.map(({ label }) => label),
+          ...copies.map(({ copyLabel }) => copyLabel),
+          ...(isLast ? [] : ['Next']),
+        ];
+        const choice = await ask({
+          message: heading,
+          detail: [
+            ...(said ? [said] : []),
+            `${ids.length > 1 ? `${index + 1} of ${ids.length}. ` : ''}${detail}`,
+            ...panes.map(
+              ({ label, note }, at) => `${label} (${note}):\n${texts[at]}`,
+            ),
+            ...(other && isCut ? ['Only the first difference is shown.'] : []),
+          ].join('\n\n'),
+          buttons: [leave, ...answers],
+          defaultId: 0,
+          cancelId: 0,
+        });
+        said = '';
+        if (choice === 0) return;
+        const button = buttons[choice - 1];
+        const copy = copies[choice - 1];
+        if (copy) {
+          const isCopied = await deps.copyText(copy.text).then(
+            () => true,
+            () => false,
+          );
+          said = `${copy.label} ${isCopied ? 'is on the clipboard' : 'could not be copied'}.`;
+          continue;
         }
-        return tell(
-          'The other version could not be checked now.',
-          'Both versions are still kept. Try again when you’re online.',
-        );
+        if (!button) break;
+        const outcome = await deck.choose(id, button.choice);
+        said = outcome.said ?? '';
+        if (outcome.done) break;
       }
-      if (choice !== 1) return;
-      if (await offline.useMine(shown.id)) {
-        deps.copyText(shown.otherText ?? '');
-        return tell('The other version is on the clipboard.');
-      }
-      const now = offline
-        .attention()
-        .find((candidate) => candidate.id === item.id);
-      if (now?.kind !== 'note') return;
-      if (now.otherText === shown.otherText) {
-        return tell(
-          'Your version could not be saved now.',
-          'It is still kept on this computer. Try again when you’re online.',
-        );
-      }
-      shown = now;
     }
+    if (said) await tell(said);
   }
 
-  async function reviewRefused(item: NoteEdit): Promise<void> {
-    const again = item.reason === NOTE_GONE ? [] : ['Try again'];
-    const buttons = ['Decide later', 'Copy my text and remove it here'];
-    const choice = await ask({
-      message: item.reason ?? 'This change was not saved.',
-      detail: `Your version:\n${excerpt(item.text)}`,
-      buttons: [...buttons, ...again],
-      defaultId: 0,
-      cancelId: 0,
-    });
-    if (choice === 1) await giveUp(item);
-    if (choice === 2) await offline.tryAgain(item.id);
+  async function showDeck(deck: Deck): Promise<void> {
+    if (!(await deps.showDeck(deck))) await reviewInBoxes(deck);
   }
 
-  async function reviewCapture(
-    item: Extract<OutboxItem, { kind: 'capture' }>,
-  ): Promise<void> {
-    const choice = await ask({
-      message: item.reason ?? 'This was not saved.',
-      detail: excerpt(captureText(item)),
-      buttons: ['Decide later', 'Try again', 'Remove'],
-      defaultId: 0,
-      cancelId: 0,
-    });
-    if (choice === 1) await offline.tryAgain(item.id);
-    if (choice === 2) {
-      deps.copyText(captureText(item));
-      await offline.discard(item.id);
-    }
-  }
+  const reviewChanges = () => showDeck(createChangesDeck(deps));
 
-  async function review(): Promise<void> {
-    for (const item of offline.attention()) {
-      if (item.kind === 'capture') await reviewCapture(item);
-      else if (item.state === 'conflict') await reviewConflict(item);
-      else await reviewRefused(item);
-    }
-  }
-
-  function waitingLine(): string[] {
+  const unsent = () => {
     const { waiting, attention } = offline.status();
+    return waiting + attention;
+  };
+
+  /** After "when". A network without Notesploy at the other end is not the user's to mend. */
+  const connectedAgain = () =>
+    offline.status().networkUp === true
+      ? 'Notesploy can be reached'
+      : 'you’re connected';
+
+  /** What to know about changes that need a decision, while there is no connection. */
+  function attentionOffline(): string[] {
+    const all = offline.attention();
+    if (all.length === 0) return [];
+    const connected = connectedAgain();
+    return [
+      all.some((item) => item.state === 'conflict')
+        ? `You can choose between the two versions when ${connected}. Both are safe on this computer.`
+        : `${changes(all.length)} ${all.length === 1 ? 'needs' : 'need'} your attention when ${connected}. Your text is safe on this computer.`,
+    ];
+  }
+
+  /** The user clicked "You’re offline": what works now, and a way to try again. */
+  async function showOffline(): Promise<void> {
+    const { waiting, networkUp } = offline.status();
+    const { notes } = offline.summary();
+    const isUp = networkUp === true;
+    const connected = connectedAgain();
+    const lines = [
+      notes > 0
+        ? `You can read and edit ${notes === 1 ? '1 note' : `${notes} notes`}.`
+        : 'There is no offline copy of your notes on this computer.',
+      ...(waiting > 0
+        ? [
+            `${changes(waiting)} ${waiting === 1 ? 'is waiting and is' : 'are waiting and are'} sent when ${connected}.`,
+          ]
+        : []),
+    ];
+    let message = isUp ? 'Can’t reach Notesploy' : 'You’re offline';
+    let detail = [lines.join(' '), ...attentionOffline()].join('\n\n');
+    while (await confirm(message, detail, ['OK', 'Try to connect'])) {
+      if (await offline.reconnect(CONNECT_WITHIN_MS)) {
+        if (offline.status().attention > 0) await reviewChanges();
+        return;
+      }
+      message =
+        offline.status().networkUp === true
+          ? 'Notesploy still can’t be reached'
+          : 'You’re still offline';
+      detail = 'Notesploy goes on trying by itself.';
+    }
+  }
+
+  function tellToSignIn(count: number): Promise<void> {
+    const isOne = count === 1;
+    return tell(
+      `${changes(count)} ${isOne ? 'has' : 'have'} not been sent yet`,
+      `${isOne ? 'It is' : 'They are'} safe and encrypted on this computer. Sign in to the same account to send ${isOne ? 'it' : 'them'}.`,
+    );
+  }
+
+  /** The server had a problem with something, and the next try is a while away. */
+  async function showPaused(): Promise<void> {
+    for (;;) {
+      const { waiting, nextTryAt } = offline.status();
+      if (waiting === 0 || nextTryAt === undefined) return;
+      const isOne = waiting === 1;
+      const isWanted = await confirm(
+        `${changes(waiting)} could not be sent yet`,
+        `Notesploy had a problem. Your ${isOne ? 'change is' : 'changes are'} safe on this computer. Next try in ${formatWait(nextTryAt - deps.now())}.`,
+        ['OK', 'Try now'],
+      );
+      if (!isWanted) return;
+      if (await offline.tryNow(SEND_WITHIN_MS)) {
+        if (offline.status().attention > 0) return reviewChanges();
+        return tell(
+          isOne ? 'Your change has been sent' : 'Your changes have been sent',
+        );
+      }
+      const { signInToSend = 0 } = offline.status();
+      if (signInToSend > 0) return tellToSignIn(signInToSend);
+    }
+  }
+
+  function waitingLines(): string[] {
+    const { waiting, attention, offline: isOffline } = offline.status();
     const lines: string[] = [];
     if (waiting > 0) {
       lines.push(
-        `${waiting} ${waiting === 1 ? 'change is' : 'changes are'} waiting to be sent.`,
+        `${changes(waiting)} ${waiting === 1 ? 'is' : 'are'} waiting to be sent. That happens while Notesploy runs${isOffline ? ' and is connected' : ''}.`,
       );
     }
-    if (attention > 0) {
+    if (isOffline) lines.push(...attentionOffline());
+    else if (attention > 0) {
       lines.push(
-        `${attention} ${attention === 1 ? 'change needs' : 'changes need'} your attention.`,
+        `${changes(attention)} ${attention === 1 ? 'needs' : 'need'} your attention.`,
       );
     }
     return lines;
   }
 
+  /** Something to do for each button of the general dialog. */
+  async function choose(
+    message: string,
+    paragraphs: string[],
+    actions: Record<string, (() => Promise<void>) | false>,
+  ): Promise<void> {
+    const { attention, offline: isOffline } = offline.status();
+    const all = Object.entries({
+      ...actions,
+      'Versions not kept…':
+        offline.kept().length > 0 &&
+        (() => showDeck(createKeptDeck({ offline, now: deps.now }))),
+      [`Review ${changes(attention)}…`]:
+        attention > 0 && !isOffline && reviewChanges,
+    }).filter(([, action]) => action !== false);
+    const choice = await ask({
+      message,
+      detail: paragraphs.join('\n\n'),
+      buttons: ['Done', ...all.map(([label]) => label)],
+      defaultId: 0,
+      cancelId: 0,
+    });
+    const action = all[choice - 1]?.[1];
+    if (action) await action();
+  }
+
+  async function deleteCopy(): Promise<void> {
+    const isSure = await confirm(
+      'Delete the offline copy?',
+      'You will not be able to open your notes without a connection. Changes that are not sent yet are kept.',
+      ['Cancel', 'Delete'],
+    );
+    if (isSure) await offline.setKeepCopy(false);
+  }
+
+  const lastUpdated = (syncedAt: number) =>
+    `last updated ${formatAge(deps.now() - syncedAt)}.`;
+
   // Set while the dialog closes to bring the copy up to date.
   let updateChosen = false;
 
   async function showCopy(): Promise<void> {
-    const attention = offline.status().attention > 0 ? ['Review changes'] : [];
     if (!offline.keepsCopy()) {
-      const buttons = ['Done', 'Turn on', ...attention];
-      const choice = await ask({
-        message: 'The offline copy is turned off',
-        detail: [
+      return choose(
+        'The offline copy is turned off',
+        [
           'Turn it on to read and edit your notes without a connection. The copy is encrypted and is deleted when you sign out.',
-          ...waitingLine(),
-        ].join('\n\n'),
-        buttons,
-        defaultId: 0,
-        cancelId: 0,
-      });
-      if (choice === 1) await offline.setKeepCopy(true);
-      if (choice === 2) await review();
-      return;
+          ...waitingLines(),
+        ],
+        { 'Turn on': () => offline.setKeepCopy(true) },
+      );
     }
 
     const { notes, bytes, syncedAt, canStore } = offline.summary();
     if (!canStore) {
-      await tell(
+      return choose(
         'There is no offline copy yet',
         [
           'Notesploy keeps one after you sign in, if this computer can store it encrypted.',
-          ...waitingLine(),
-        ].join('\n\n'),
+          ...waitingLines(),
+        ],
+        {},
       );
-      return;
     }
-    const choice = await ask({
-      message: `${notes} ${notes === 1 ? 'note is' : 'notes are'} available offline`,
-      detail: [
+    const { updating, offline: isOffline } = offline.status();
+    return choose(
+      `${notes} ${notes === 1 ? 'note is' : 'notes are'} available offline`,
+      [
+        'These are your newest notes and older ones you opened on this computer. Search, Ask, audio, video and flashcard reviews need a connection.',
         `The copy uses ${formatSize(bytes)} on this computer. It is encrypted and is deleted when you sign out.`,
-        syncedAt === undefined
-          ? 'It is still being made.'
-          : `Last updated ${formatAge(deps.now() - syncedAt)}.`,
-        ...waitingLine(),
-      ].join('\n\n'),
-      buttons: ['Done', 'Update now', 'Turn off and delete', ...attention],
-      defaultId: 0,
-      cancelId: 0,
-    });
-    if (choice === 1) updateChosen = true;
-    if (choice === 2) await offline.setKeepCopy(false);
-    if (choice === 3) await review();
+        updating
+          ? 'It is being updated now.'
+          : syncedAt === undefined
+            ? 'It is still being made.'
+            : `It was ${lastUpdated(syncedAt)}`,
+        ...waitingLines(),
+      ],
+      {
+        'Update now':
+          !updating &&
+          (async () => {
+            updateChosen = true;
+          }),
+        // Not while these notes are the only ones within reach.
+        'Delete offline copy…': !isOffline && deleteCopy,
+      },
+    );
   }
 
-  /** An update can take minutes. The other dialogs must not have to wait for it. */
+  /** Brings the copy up to date. It can take minutes, so nobody is interrupted with the result. */
+  async function update(): Promise<void> {
+    const report = async (message: string, detail: string) => {
+      if (deps.isFocused() && !open) await once(() => tell(message, detail));
+      else deps.notify(message, detail);
+    };
+    if (offline.status().offline) {
+      if (!(await offline.reconnect(CONNECT_WITHIN_MS))) {
+        const { syncedAt } = offline.summary();
+        return report(
+          offline.status().networkUp === true
+            ? 'The offline copy can’t be updated while Notesploy can’t be reached'
+            : 'The offline copy can’t be updated while you’re offline',
+          syncedAt === undefined
+            ? `That happens by itself when ${connectedAgain()}.`
+            : `It was ${lastUpdated(syncedAt)}`,
+        );
+      }
+    }
+    await report(...updateResult(await offline.updateNow()));
+  }
+
+  function updateResult(isUpdated: boolean): [message: string, detail: string] {
+    if (!isUpdated) {
+      return [
+        'The offline copy could not be fully updated',
+        'Notesploy will try again by itself.',
+      ];
+    }
+    const { notes } = offline.summary();
+    return [
+      'The offline copy is up to date',
+      `${notes} ${notes === 1 ? 'note is' : 'notes are'} ready to read offline.`,
+    ];
+  }
+
+  /** The other dialogs must not have to wait for an update. */
   async function show(dialog: () => Promise<void>): Promise<void> {
     await once(dialog);
     if (!updateChosen) return;
     updateChosen = false;
-    const updated = await offline.updateNow();
-    await once(() =>
-      tell(
-        updated
-          ? 'The offline copy is up to date.'
-          : 'The offline copy could not be fully updated.',
-        updated ? undefined : 'Notesploy will try again by itself.',
-      ),
+    await update();
+  }
+
+  /** What the status in the page is about at the moment. */
+  function reviewDialog(): () => Promise<void> {
+    const status = offline.status();
+    const { signInToSend = 0 } = status;
+    if (signInToSend > 0) return () => tellToSignIn(signInToSend);
+    if (status.offline) return showOffline;
+    if (status.attention > 0) return reviewChanges;
+    if (status.nextTryAt !== undefined) return showPaused;
+    return showCopy;
+  }
+
+  async function askBeforeSignOut(): Promise<boolean> {
+    if (offline.status().waiting > 0 && !offline.status().offline) {
+      await offline.tryNow(SEND_BEFORE_SIGN_OUT_MS);
+    }
+    const count = unsent();
+    const isOne = count === 1;
+    return (
+      count === 0 ||
+      (await confirm(
+        `${changes(count)} ${isOne ? 'has' : 'have'} not been sent yet`,
+        `${isOne ? 'It stays' : 'They stay'} encrypted on this computer and ${isOne ? 'is' : 'are'} only sent when you sign in to this account here again.`,
+        ['Stay signed in', 'Sign out anyway'],
+      ))
     );
   }
 
+  let signOutQuestion: Promise<boolean> | undefined;
+
   return {
     showCopy: () => show(showCopy),
-    /** Opens the changes that need a decision, or the general dialog when there are none. */
-    review: () => show(offline.status().attention > 0 ? review : showCopy),
+    /** Opens the changes that need a decision, or whatever else there is to say. */
+    review: () => show(() => reviewDialog()()),
+    /** Also for a button outside these dialogs. Resolves when the result has been reported. */
+    update,
+    /** An update that was started on the Settings page has ended, and nobody is looking at it. */
+    copyUpdated: (isUpdated: boolean) =>
+      deps.notify(...updateResult(isUpdated)),
     /** The page asked for something that needs a connection. */
-    needsConnection: () => once(() => tell(OFFLINE_MESSAGE)),
+    needsConnection: () =>
+      once(() => tell(messageFor(OFFLINE_MESSAGE, offline.status().networkUp))),
+    /**
+     * The user chose to sign out. Resolves to whether that may go on. Another dialog may be open:
+     * this one has to be answered all the same.
+     */
+    async maySignOut(): Promise<boolean> {
+      signOutQuestion ??= askBeforeSignOut().finally(() => {
+        signOutQuestion = undefined;
+      });
+      const isAllowed = await signOutQuestion;
+      if (isAllowed) offline.signingOut();
+      return isAllowed;
+    },
   };
 }

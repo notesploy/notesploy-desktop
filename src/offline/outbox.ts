@@ -4,8 +4,12 @@ import type { SealedFolder } from './sealed-folder';
 // Changes made while Notesploy could not be reached, kept encrypted on disk until the server has
 // them. Every item belongs to the account that made it and is only ever sent for that account.
 
-/** 'waiting' is sent on its own. The other two need a decision from the user. */
-export type ItemState = 'waiting' | 'conflict' | 'refused';
+/**
+ * 'waiting' is sent on its own. 'conflict' and 'refused' need a decision from the user. 'kept' is
+ * decided: a text the user gave up stays for KEPT_MS, in case that was a mistake. It is never sent,
+ * and it is in kept(), not in items().
+ */
+export type ItemState = 'waiting' | 'conflict' | 'refused' | 'kept';
 
 interface ItemBase {
   id: string;
@@ -18,6 +22,10 @@ interface ItemBase {
   attempts?: number;
   /** Not before this time, after such a failure. */
   notBefore?: number;
+  /** Since when it needs a decision. */
+  setAsideAt?: number;
+  /** When the user gave it up. */
+  keptAt?: number;
 }
 
 export interface NoteEdit extends ItemBase {
@@ -33,7 +41,18 @@ export interface NoteEdit extends ItemBase {
   otherText?: string;
   /** Sent again by the user after it had been set aside, so there may be newer text by now. */
   retried?: boolean;
+  /** In conflict with a text from another window of this app. */
+  otherWindow?: true;
+  /** Whether the other version was written in this app. Only for telling the user where it is from. */
+  isOtherFromHere?: boolean;
+  /** The title of the note, once it is known. */
+  title?: string;
+  /** Which version the user gave up, when the state is 'kept'. Both texts are still here. */
+  gaveUp?: GivenUp;
 }
+
+/** `text`, `otherText`, or both, because the note itself is gone. */
+export type GivenUp = 'mine' | 'other' | 'both';
 
 /** `id` is the idempotency key, so sending twice within a day saves once. */
 export interface Capture extends ItemBase {
@@ -54,6 +73,8 @@ export type OutboxItem = NoteEdit | Capture;
 interface OwnSave {
   revision: number;
   at: number;
+  /** Of the text that was saved. */
+  hash?: string;
 }
 
 interface Contents {
@@ -62,8 +83,13 @@ interface Contents {
   saves: Record<string, OwnSave>;
 }
 
+export const CHANGED_IN_OTHER_WINDOW =
+  'This note was also changed in another window.';
+
 const FILE = /^items(?:-|$)/;
 const SAVES_KEPT_MS = 24 * 60 * 60_000;
+/** How long a text that the user gave up can be copied. */
+export const KEPT_MS = 30 * 24 * 60 * 60_000;
 const TEXTS_REMEMBERED = 20;
 
 export function addAttempts(item: NoteEdit, hashes: readonly string[]): void {
@@ -100,6 +126,9 @@ export function createOutbox({
   let opening: Promise<void> | undefined;
   let file = 'items';
 
+  const isStillKept = ({ state, keptAt }: OutboxItem) =>
+    state !== 'kept' || now() - (keptAt ?? 0) < KEPT_MS;
+
   /**
    * Applies a change and resolves once it is on disk. When it cannot be written the change is
    * undone and this rejects, so nobody is told that something is safe when it is not.
@@ -110,6 +139,7 @@ export function createOutbox({
       if (!folder) await open().catch(() => {});
       if (!folder) throw new Error('Nothing can be stored on this computer.');
       const draft = structuredClone(contents);
+      draft.items = draft.items.filter(isStillKept);
       change(draft);
       await folder.write(file, Buffer.from(JSON.stringify(draft)), true);
       contents = draft;
@@ -136,6 +166,7 @@ export function createOutbox({
     }
     // A damaged list, or one from a newer version, is left alone beside the new one.
     if (!found && names.length > 0) file = `items-${randomUUID()}`;
+    contents.items = contents.items.filter(isStillKept);
     for (const [noteId, save] of Object.entries(contents.saves)) {
       if (now() - save.at > SAVES_KEPT_MS) delete contents.saves[noteId];
     }
@@ -161,13 +192,31 @@ export function createOutbox({
     open,
 
     canStore: () => folder !== null,
+    /** What waits to be sent or needs a decision. */
     items: (owner: string): readonly OutboxItem[] =>
-      contents.items.filter((item) => item.owner === owner),
+      contents.items.filter(
+        (item) => item.owner === owner && item.state !== 'kept',
+      ),
+    /** What the user gave up in the last 30 days, the latest first. */
+    kept: (owner: string): readonly OutboxItem[] =>
+      contents.items
+        .filter(
+          (item) =>
+            item.owner === owner && item.state === 'kept' && isStillKept(item),
+        )
+        .sort((one, other) => (other.keptAt ?? 0) - (one.keptAt ?? 0)),
     get: (id: string) => contents.items.find((item) => item.id === id),
     ownSave: (noteId: string) => contents.saves[noteId],
 
-    /** One entry per note: a later edit replaces the text and keeps the revision it began from. */
-    putNote(edit: {
+    /**
+     * One entry per note: a later edit replaces the text and keeps the revision it began from. But
+     * only if it was made on top of that text. Another window may have been open on the note for
+     * longer than that, and then both texts are kept for the user to decide.
+     */
+    putNote({
+      from,
+      ...edit
+    }: {
       owner: string;
       threadId: string;
       noteId: string;
@@ -175,24 +224,59 @@ export function createOutbox({
       text: string;
       /** This text and earlier ones that the page may have sent before the connection failed. */
       attempted: readonly string[];
+      /** Hash of the text that the edit began with, if the page says so. */
+      from?: string;
     }): Promise<void> {
       const id = `note:${edit.owner}:${edit.noteId}`;
+      const knows = (textHash: string) =>
+        from === undefined ||
+        from === textHash ||
+        edit.attempted.includes(textHash);
       return commit((draft) => {
         const existing = draft.items.find((item) => item.id === id);
-        if (existing?.kind === 'note') {
-          existing.text = edit.text;
-          existing.queuedAt = now();
-          addAttempts(existing, edit.attempted);
+        const other =
+          existing?.kind === 'note' && !knows(hash(existing.text))
+            ? existing
+            : undefined;
+        // Typing went on in the window whose text has been put beside the other one.
+        const beside = draft.items.find(
+          (item): item is NoteEdit =>
+            item.kind === 'note' &&
+            item.state === 'conflict' &&
+            item.owner === edit.owner &&
+            item.noteId === edit.noteId &&
+            item.otherWindow === true &&
+            from !== undefined &&
+            knows(hash(item.text)),
+        );
+        const same = beside ?? (other ? undefined : existing);
+        if (same?.kind === 'note') {
+          same.text = edit.text;
+          same.queuedAt = now();
+          addAttempts(same, edit.attempted);
           return;
         }
-        draft.items.push({
+        const item: NoteEdit = {
           ...edit,
           attempted: [...edit.attempted],
           kind: 'note',
           id,
           queuedAt: now(),
           state: 'waiting',
-        });
+        };
+        if (other) {
+          item.id = `${id}:${randomUUID()}`;
+          item.state = 'conflict';
+          item.reason = CHANGED_IN_OTHER_WINDOW;
+          item.otherText = other.text;
+          item.otherWindow = true;
+          item.isOtherFromHere = true;
+          item.setAsideAt = now();
+        }
+        const last = draft.saves[edit.noteId];
+        // That save came from another window, and is no reason to replace what it saved.
+        if (last?.hash !== undefined && !knows(last.hash)) item.retried = true;
+        draft.items.push(item);
       });
     },
 
@@ -234,9 +318,67 @@ export function createOutbox({
       });
     },
 
+    /** Only for what is saved somewhere else. A text the user decided against goes to giveUp(). */
     remove(id: string): Promise<void> {
       return commit((draft) => {
         draft.items = draft.items.filter((item) => item.id !== id);
+      });
+    },
+
+    /**
+     * The user has decided. In one write, so that there is no moment without either the question or
+     * the text. It gets an id of its own: a new edit or the same capture must not run into it.
+     */
+    giveUp(id: string, gaveUp: GivenUp = 'mine'): Promise<void> {
+      return commit((draft) => {
+        const item = draft.items.find((candidate) => candidate.id === id);
+        if (!item) return;
+        item.id = `kept:${randomUUID()}`;
+        item.state = 'kept';
+        item.keptAt = now();
+        if (item.kind === 'note') item.gaveUp = gaveUp;
+      });
+    },
+
+    /**
+     * The user has decided about the two texts in `seen`, and the note says `inNote` now. In one
+     * write, so that there is no moment without either the question or the text that was given up.
+     * If more has been written meanwhile, that is a question of its own: resolves to false.
+     */
+    async settle(
+      seen: NoteEdit,
+      inNote: string,
+      gaveUp?: GivenUp,
+    ): Promise<boolean> {
+      let isSettled = false;
+      await commit((draft) => {
+        const item = draft.items.find((candidate) => candidate.id === seen.id);
+        isSettled = item?.kind === 'note' && item.text === seen.text;
+        if (isSettled) {
+          draft.items = draft.items.filter((candidate) => candidate !== item);
+        } else if (item?.kind === 'note') {
+          item.otherText = inNote;
+        }
+        if (gaveUp === undefined) return;
+        draft.items.push({
+          ...structuredClone(seen),
+          id: `kept:${randomUUID()}`,
+          state: 'kept',
+          keptAt: now(),
+          gaveUp,
+        });
+      });
+      return isSettled;
+    },
+
+    /** Everything that waits is due now, and its failures are forgotten. */
+    makeDue(owner: string): Promise<void> {
+      return commit((draft) => {
+        for (const item of draft.items) {
+          if (item.owner !== owner || item.state !== 'waiting') continue;
+          item.notBefore = undefined;
+          item.attempts = undefined;
+        }
       });
     },
 
@@ -250,15 +392,20 @@ export function createOutbox({
       state: 'conflict' | 'refused',
       reason: string,
       otherText?: string,
+      title?: string,
+      isOtherFromHere?: boolean,
     ): Promise<void> {
       return commit((draft) => {
         const item = draft.items.find((candidate) => candidate.id === id);
         if (!item) return;
         item.state = state;
         item.reason = reason;
+        item.setAsideAt = now();
         if (item.kind !== 'note') return;
         item.id = `${item.id}:${item.queuedAt}`;
         item.otherText = otherText;
+        item.title = title ?? item.title;
+        item.isOtherFromHere = isOtherFromHere;
         if (state !== 'conflict') return;
         draft.items = draft.items.filter(
           (other) =>
@@ -281,7 +428,11 @@ export function createOutbox({
       return commit((draft) => {
         const item = draft.items.find((candidate) => candidate.id === id);
         if (item?.kind !== 'note') return;
-        draft.saves[item.noteId] = { revision, at: now() };
+        draft.saves[item.noteId] = {
+          revision,
+          at: now(),
+          hash: hash(sentText),
+        };
         if (item.text === sentText) {
           draft.items = draft.items.filter((candidate) => candidate !== item);
         } else {

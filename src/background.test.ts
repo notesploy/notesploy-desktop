@@ -159,10 +159,14 @@ describe('createBackgroundLifecycle', () => {
     const { win, close } = fakeWindow();
     lifecycle.attach(win);
     const event = close();
-    expect(event.preventDefault).not.toHaveBeenCalled();
+    // The window goes with the app, once every page may go. Until then it stays.
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
     expect(win.hide).not.toHaveBeenCalled();
     expect(quit).toHaveBeenCalledTimes(1);
-    expect(lifecycle.isQuitting()).toBe(true);
+    expect(lifecycle.isQuitting()).toBe(false);
+    lifecycle.markQuitting();
+    expect(close().preventDefault).not.toHaveBeenCalled();
+    expect(quit).toHaveBeenCalledTimes(1);
   });
 
   it('quits instead of hiding on Windows when the tray could not be created', () => {
@@ -177,6 +181,61 @@ describe('createBackgroundLifecycle', () => {
     close();
     expect(win.hide).not.toHaveBeenCalled();
     expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for the last window when there is no tray and others are open', () => {
+    const { app, quit } = fakeApp();
+    let others = 2;
+    let isVisible = true;
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'linux',
+      app,
+      hasTray: () => false,
+      hasOtherWindows: () => others > 0,
+    });
+    const { win, close } = fakeWindow({ isVisible: () => isVisible });
+    lifecycle.attach(win);
+
+    others = 1;
+    lifecycle.otherWindowClosed();
+    others = 0;
+    lifecycle.otherWindowClosed();
+    expect(quit).not.toHaveBeenCalled();
+
+    others = 1;
+    expect(close().preventDefault).toHaveBeenCalledTimes(1);
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    isVisible = false;
+    expect(quit).not.toHaveBeenCalled();
+    others = 0;
+    lifecycle.otherWindowClosed();
+    expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for the last window when closing quits and others are open', () => {
+    const { app, quit } = fakeApp();
+    let others = 1;
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'win32',
+      app,
+      keepRunning: () => false,
+      hasOtherWindows: () => others > 0,
+    });
+    const { win, close } = fakeWindow({ isVisible: () => false });
+    lifecycle.attach(win);
+    expect(close().preventDefault).toHaveBeenCalledTimes(1);
+    expect(quit).not.toHaveBeenCalled();
+    others = 0;
+    lifecycle.otherWindowClosed();
+    expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('goes on in the tray when the last other window closes', () => {
+    const { app, quit } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({ platform: 'win32', app });
+    lifecycle.attach(fakeWindow({ isVisible: () => false }).win);
+    lifecycle.otherWindowClosed();
+    expect(quit).not.toHaveBeenCalled();
   });
 
   it('keeps hiding on macOS without a tray, because the dock brings the window back', () => {
@@ -194,10 +253,76 @@ describe('createBackgroundLifecycle', () => {
     expect(quit).not.toHaveBeenCalled();
   });
 
-  it('shows the tray hint only once on Windows and Linux', () => {
+  it('quits on close when the user has chosen that', () => {
+    const { app, quit } = fakeApp();
+    let keep = true;
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'win32',
+      app,
+      keepRunning: () => keep,
+    });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    close();
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(quit).not.toHaveBeenCalled();
+    keep = false;
+    expect(close().preventDefault).toHaveBeenCalledTimes(1);
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks again on the next close when the user stayed the first time', () => {
+    const { app, quit } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'win32',
+      app,
+      keepRunning: () => false,
+    });
+    const { win, close } = fakeWindow({ isVisible: () => true });
+    lifecycle.attach(win);
+    close();
+    // Quick capture was closed meanwhile. The main window is still there.
+    lifecycle.otherWindowClosed();
+    expect(quit).toHaveBeenCalledTimes(1);
+    close();
+    expect(quit).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not end an app that was started without its window', () => {
+    const { app, quit } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'win32',
+      app,
+      keepRunning: () => false,
+    });
+    lifecycle.attach(fakeWindow({ isVisible: () => false }).win);
+    // Nobody has closed the main window. Only quick capture was used.
+    lifecycle.otherWindowClosed();
+    expect(quit).not.toHaveBeenCalled();
+  });
+
+  it('always keeps running on macOS', () => {
+    const { app, quit } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'darwin',
+      app,
+      keepRunning: () => false,
+    });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    close();
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(quit).not.toHaveBeenCalled();
+  });
+
+  it('shows the tray hint until it was really shown, and then no more', () => {
     const { app } = fakeApp();
     let shown = false;
-    const onFirstHide = vi.fn();
+    // Notifications are switched off the first time.
+    const onFirstHide = vi
+      .fn((seen: () => void) => seen())
+      .mockImplementationOnce(() => {});
     const lifecycle = createBackgroundLifecycle({
       platform: 'linux',
       app,
@@ -213,7 +338,7 @@ describe('createBackgroundLifecycle', () => {
     close();
     close();
     expect(win.hide).toHaveBeenCalledTimes(3);
-    expect(onFirstHide).toHaveBeenCalledTimes(1);
+    expect(onFirstHide).toHaveBeenCalledTimes(2);
     expect(shown).toBe(true);
   });
 

@@ -26,6 +26,11 @@ macOS. Linux packages are updated by installing a newer package.
    - `Notesploy-Setup.exe` and the Squirrel `RELEASES` and `.nupkg` files (Windows)
    - a `.zip` and a `.dmg` (macOS)
    - a `.deb` and a `.rpm` (Linux)
+
+   Do not rename them. The app offers `Notesploy-Setup.exe` and
+   `Notesploy-<version>-<arch>.dmg` as a direct download, and opens the release
+   page when it does not find that exact name.
+
 6. Edit the release notes if needed, then click **Publish release**. Only
    published, non-prerelease releases are served to auto-updates.
 7. Install the previous beta and confirm that it finds the new version within

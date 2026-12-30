@@ -6,6 +6,11 @@ import {
   type CookieLike,
 } from './account';
 import {
+  createCaptureResults,
+  type CaptureAccess,
+  type CaptureResult,
+} from './capture-results';
+import {
   createConnection,
   PATIENT_PROBE_MS,
   QUICK_PROBE_MS,
@@ -20,21 +25,26 @@ import { createLocalCopy, type CopySummary } from './local-copy';
 import {
   createOutbox,
   type Capture,
+  type GivenUp,
   type NoteEdit,
   type OutboxItem,
 } from './outbox';
 import {
   createResponder,
   createThreadLookup,
+  FROM_HEADER,
   TRIED_HEADER,
   type ResponderMode,
 } from './responder';
+import { findTitle } from './router-data';
 import type { SealedFolder } from './sealed-folder';
 import {
   CHECK_LIBRARY,
   createSender,
   type ApiAnswer,
   type ApiRequest,
+  type Decision,
+  type SenderAccount,
 } from './sender';
 import { createSync, type Download } from './sync';
 
@@ -78,6 +88,22 @@ export interface OfflineStatus {
   waiting: number;
   /** Changes that need a decision. */
   attention: number;
+  /** The system's view of the network. With `offline`, it tells whose fault it is. */
+  networkUp?: boolean;
+  /** An update of the copy that the user asked for is running. */
+  updating?: boolean;
+  /**
+   * When the next try is: while offline, the next time Notesploy is asked. Otherwise set if
+   * everything that waits has been put off.
+   */
+  nextTryAt?: number;
+  /** Set for a moment, when the last change that was waiting has reached the server. */
+  allSent?: boolean;
+  /**
+   * Changes of the account that was signed in here, whose session has ended. They are sent once it
+   * signs in again. Only this number is known without that.
+   */
+  signInToSend?: number;
 }
 
 export interface OfflineModeOptions {
@@ -95,8 +121,11 @@ export interface OfflineModeOptions {
   isAppPage(pathname: string): boolean;
   /** Whether someone may be looking at the app. */
   isInUse(): boolean;
-  /** Reloads the data of the open page. Resolves when it has it, or will get it by itself. */
-  refreshPages(): Promise<void>;
+  /**
+   * Reloads the data of the open page. Resolves when it has it, or will get it by itself. After a
+   * capture only a list can be out of date, and one the user has scrolled far into can wait.
+   */
+  refreshPages(after?: 'capture'): Promise<void>;
   /** Notesploy can be reached again. */
   onReachable(): void;
   /**
@@ -106,9 +135,15 @@ export interface OfflineModeOptions {
   onFrameOutdated(): Promise<boolean>;
   /** The page asked for something that needs a connection, and stays as it is. */
   onRefused(): void;
+  /** A page has saved a note edit on this computer. Other windows still show the text before it. */
+  onNoteKept?(): void;
   onStatus(status: OfflineStatus): void;
+  /** An update of the copy has ended, complete or not. */
+  onSynced?(): void;
   /** The copy was deleted because the account signed out or changed. */
   onSignedOut(): void;
+  /** It is known who is signed in now. */
+  onSignedIn?(): void;
   /** Whether the user wants a copy. Without one, unsent changes are still kept. */
   keepCopy: boolean;
   log(message: string): void;
@@ -134,8 +169,19 @@ const NOTE_REFRESH_AGAIN_MS = 15_000;
 const CLOCKS_DIFFER_MS = 10 * 60_000;
 const SYNC_AFTER_CHANGE_MS = 20_000;
 const SYNC_AFTER_SETTINGS_MS = 1_000;
+// The page hears about the network before the system tells the main process. Its word counts for
+// this long, and no longer: a page that is closed does not hear anything any more.
+const TRUST_PAGE_MS = 5_000;
 // Until the app can open without a connection, a run that failed is not left for long.
 const SYNC_UNTIL_USABLE_MS = 60_000;
+// More than there can be windows that are loading at the same time.
+const PENDING_PATHS = 10;
+// Somebody has pressed the shortcut for quick capture and waits for its window.
+const ACCESS_WITHIN_MS = 2_000;
+// A decision is answered when the open page shows it, but not later than this.
+const SHOW_WITHIN_MS = 1_000;
+// How long after somebody has chosen to sign out the end of the session is their own doing.
+const SIGN_OUT_TAKES_MS = 60_000;
 
 type Mode = 'online' | ResponderMode;
 
@@ -159,6 +205,17 @@ function oneAtATime(job: () => Promise<void>): () => Promise<void> {
   };
 }
 
+/** Waits for something, but not for ever. It goes on by itself. */
+const atMost = (ms: number, job: Promise<unknown>): Promise<void> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    job.then(done, done);
+  });
+
 export function createOfflineMode(options: OfflineModeOptions) {
   const { appOrigin, session, hash, log } = options;
   const scheme = new URL(appOrigin).protocol.slice(0, -1);
@@ -169,7 +226,8 @@ export function createOfflineMode(options: OfflineModeOptions) {
   let reader: string | undefined;
   // Raised whenever the session cookie changes, so older work for another sign-in stops.
   let signIn = 0;
-  let pendingPath: string | undefined;
+  // Pages to open once the Library has loaded, the latest last. Several windows can be loading.
+  let pendingPaths: string[] = [];
   let openedFrame: string | undefined;
   // The same for a Library that was served from the copy and is not on screen yet.
   let servedFrame: string | undefined;
@@ -188,6 +246,19 @@ export function createOfflineMode(options: OfflineModeOptions) {
   let holdTimer: NodeJS.Timeout | undefined;
   let checkTimer: NodeJS.Timeout | undefined;
   let lastStatus = '';
+  let networkUpInPage: boolean | undefined;
+  let networkTimer: NodeJS.Timeout | undefined;
+  // Items that leave the outbox at this moment because the server has them.
+  let delivering = 0;
+  // How many passes are sending something at the moment.
+  let sending = 0;
+  // The user has asked for an update of the copy, and it is not finished.
+  let updating = false;
+  // Whose session has ended without their doing. Their changes wait for a new one.
+  let signedOutOwner: string | undefined;
+  let signOutWantedAt = -Infinity;
+
+  const isNetworkUp = () => networkUpInPage ?? options.isNetworkUp();
 
   const direct = { bypassCustomProtocolHandlers: true } as const;
 
@@ -206,6 +277,13 @@ export function createOfflineMode(options: OfflineModeOptions) {
     openFolder: options.openOutboxFolder,
     hash,
     now,
+    onChange: () => {
+      results.changed();
+      reportStatus();
+    },
+  });
+  const results = createCaptureResults({
+    outbox,
     onChange: () => reportStatus(),
   });
 
@@ -228,6 +306,10 @@ export function createOfflineMode(options: OfflineModeOptions) {
     });
     return { status: response.status, body: await response.text() };
   }
+
+  /** Signed in or not. A page from somewhere else, such as a hotel's sign-in page, is not JSON. */
+  const isOwnAnswer = (code: number, body: string) =>
+    code === 200 && (body === 'null' || body.startsWith('{'));
 
   const account = createAccount({
     cookieName: options.cookieName,
@@ -312,20 +394,45 @@ export function createOfflineMode(options: OfflineModeOptions) {
     },
   });
 
+  async function deliver(leaving: () => Promise<void>): Promise<void> {
+    delivering++;
+    await leaving().finally(() => delivering--);
+  }
+
+  // What the pages of this app have saved last, as hashes. Another window may still show older text.
+  const savedByPages = new Map<string, string>();
   const sender = createSender({
-    outbox,
+    outbox: {
+      ...outbox,
+      // The window of a capture says itself that it is saved.
+      remove: (id) =>
+        results.isFollowed(id)
+          ? outbox.remove(id)
+          : deliver(() => outbox.remove(id)),
+      noteSaved: (...saved) => deliver(() => outbox.noteSaved(...saved)),
+    },
     request,
     noteSaved: sync.noteSaved,
+    captureSaved: results.saved,
+    titleOf: titleInCopy,
+    isFromHere: (noteId, textHash) =>
+      savedByPages.get(noteId) === textHash ||
+      outbox.ownSave(noteId)?.hash === textHash,
     hash,
     now,
   });
 
+  async function titleInCopy(threadId: string): Promise<string | undefined> {
+    if (reader === undefined) return undefined;
+    const page = await copy.read(noteKey(threadId));
+    return page ? findTitle(page.body.toString('utf8')) : undefined;
+  }
+
   const connection = createConnection({
     async probe(limitMs, signal) {
-      // Any real answer from Notesploy counts, signed in or not. A page from somewhere else, such
-      // as a hotel's sign-in page, is not JSON.
+      // Any real answer from Notesploy counts.
       const { status, body } = await getSession('', limitMs, signal);
-      return status === 200 && (body === 'null' || body.startsWith('{'));
+      return isOwnAnswer(status, body);
     },
     onChange(online) {
       log(online ? 'Notesploy can be reached again.' : 'Working offline.');
@@ -335,6 +442,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
       void sendNotes();
       options.onReachable();
     },
+    onRetryPlanned: () => reportStatus(),
     setTimeout: (callback, ms) => setTimeout(callback, ms),
     clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
     random: Math.random,
@@ -348,6 +456,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
     if (ours && (changes || original.headers.has(TRIED_HEADER))) {
       const headers = new Headers(original.headers);
       headers.delete(TRIED_HEADER);
+      headers.delete(FROM_HEADER);
       if (changes) headers.set('Origin', appOrigin);
       forwarded = new Request(original, { headers });
     }
@@ -378,23 +487,26 @@ export function createOfflineMode(options: OfflineModeOptions) {
     network,
     mayStillBeOnline: () =>
       !connection.isConfirmedOffline() && options.isNetworkUp(),
+    isNetworkUp,
     async unreachable() {
       await connection.check();
       if (connection.isOnline()) await new Promise(() => {});
     },
     openAfterLibrary: (path) => {
-      pendingPath = path;
+      pendingPaths = [...pendingPaths, path].slice(-PENDING_PATHS);
     },
     libraryServed: () => {
       servedFrame = copy.tag(LIBRARY_DOCUMENT);
     },
     isAppPage: options.isAppPage,
     signOut: async () => {
+      signOutWantedAt = now();
       await forget();
       await session.cookies.remove(`${appOrigin}/`, options.cookieName);
       await session.cookies.flushStore();
     },
     noteKept() {
+      options.onNoteKept?.();
       hold();
       if (!connection.isOnline()) return;
       settleMode();
@@ -439,13 +551,35 @@ export function createOfflineMode(options: OfflineModeOptions) {
   }
 
   function status(): OfflineStatus {
-    const all = items();
+    // The window of a capture still says itself what becomes of it.
+    const all = items().filter(({ id }) => !results.isFollowed(id));
     const waiting = all.filter((item) => item.state === 'waiting').length;
+    const isOffline = mode === 'offline';
     return {
-      offline: mode === 'offline',
+      offline: isOffline,
       waiting,
       attention: all.length - waiting,
+      updating: updating || undefined,
+      ...(isOffline
+        ? { networkUp: isNetworkUp(), nextTryAt: connection.nextTryAt() }
+        : { nextTryAt: waiting > 0 ? nextTryAt() : undefined }),
+      signInToSend:
+        reader === undefined && signedOutOwner !== undefined
+          ? outbox.items(signedOutOwner).length || undefined
+          : undefined,
+      ...(delivering > 0 &&
+        !isOffline &&
+        reader !== undefined &&
+        all.length === 0 && { allSent: true }),
     };
+  }
+
+  function nextTryAt(): number | undefined {
+    const due = reader === undefined ? undefined : sender.nextTry(reader);
+    if (due !== undefined) return due;
+    // The sign-in could not be checked, for example, so nothing was even tried.
+    const waitsForTimer = sending === 0 && sendTimer !== undefined;
+    return waitsForTimer && sendAt > now() ? sendAt : undefined;
   }
 
   function reportStatus(): void {
@@ -461,8 +595,13 @@ export function createOfflineMode(options: OfflineModeOptions) {
 
   /** Deletes the copy. Unsent changes stay, encrypted and hidden, until their owner is back. */
   async function forget(): Promise<void> {
+    const isWanted = now() - signOutWantedAt < SIGN_OUT_TAKES_MS;
+    signOutWantedAt = -Infinity;
+    signedOutOwner = isWanted
+      ? undefined
+      : (reader ?? copy.owner()?.id ?? signedOutOwner);
     reader = undefined;
-    pendingPath = undefined;
+    pendingPaths = [];
     openedFrame = undefined;
     settleMode();
     await copy.clear();
@@ -484,10 +623,14 @@ export function createOfflineMode(options: OfflineModeOptions) {
       if (owner && owner.id !== check.owner.id) await forget();
       await copy.setOwner(check.owner);
       if (started !== signIn) return;
+      const isNew = reader === undefined;
       reader = check.owner.id;
+      signedOutOwner = undefined;
       reportStatus();
+      if (isNew) options.onSignedIn?.();
       return;
     }
+    signedOutOwner = owner?.id ?? signedOutOwner;
     reader = undefined;
     settleMode();
     if (!owner) return;
@@ -530,11 +673,24 @@ export function createOfflineMode(options: OfflineModeOptions) {
     await options.refreshPages();
   }
 
+  /** One pass at a time, during which the status says that something is being sent. */
+  const passOf = (job: () => Promise<void>) =>
+    oneAtATime(async () => {
+      sending++;
+      reportStatus();
+      try {
+        await job();
+      } finally {
+        sending--;
+        reportStatus();
+      }
+    });
+
   /**
    * Sends note edits and gives open pages the new versions, round after round. Steps aside when
    * none is left. Until then the page's saves must keep going through the outbox, in order.
    */
-  const sendNotes = oneAtATime(async () => {
+  const sendNotes = passOf(async () => {
     if (!connection.isOnline()) return;
     try {
       // Right after the start, the copy answers until the server has. Requests of the page that
@@ -590,9 +746,10 @@ export function createOfflineMode(options: OfflineModeOptions) {
     sendLater(RETRY_MS);
   }
 
-  const sendCaptures = oneAtATime(async () => {
-    if (!connection.isOnline() || !hasWaiting('capture')) return;
+  const sendCaptures = passOf(async () => {
+    const expected = results.ids();
     try {
+      if (!connection.isOnline() || !hasWaiting('capture')) return;
       const check = await identify();
       if (check.kind === 'unknown') sendLater(RETRY_MS);
       if (check.kind !== 'signed-in') return;
@@ -602,13 +759,17 @@ export function createOfflineMode(options: OfflineModeOptions) {
       if (stopped?.why === 'offline') connection.lost();
       if (stopped?.why === 'later') sendLater(stopped.afterMs);
       if (stopped?.why === 'sign-in') sendLater(RETRY_MS);
+      results.passEnded(expected);
       if (items().length < before && connection.isOnline()) {
-        await options.refreshPages();
+        // Not awaited: the next capture may already be on its way, and somebody watches it.
+        void options.refreshPages('capture').catch(() => {});
         scheduleSync(SYNC_AFTER_CHANGE_MS);
       }
     } catch (error) {
       log(`Could not send what was waiting: ${(error as Error).message}`);
       sendLater(RETRY_MS);
+    } finally {
+      results.passEnded(expected);
     }
   });
 
@@ -630,6 +791,42 @@ export function createOfflineMode(options: OfflineModeOptions) {
       if (reader === undefined) void start();
       else sendWaiting();
     }, afterMs);
+  }
+
+  /** Sends what waits, put off or not. Resolves to whether nothing is left after that time. */
+  async function tryNow(withinMs: number): Promise<boolean> {
+    if (reader !== undefined && connection.isOnline()) {
+      await sender.makeDue(reader);
+      clearTimeout(sendTimer);
+      sendTimer = undefined;
+      const passes = [
+        ...(hasWaiting('note') ? [sendNotes()] : []),
+        ...(hasWaiting('capture') ? [sendCaptures()] : []),
+      ];
+      await atMost(withinMs, Promise.all(passes));
+    }
+    // Without a sign-in nothing counts as waiting, and nothing has been sent either.
+    return reader !== undefined && status().waiting === 0;
+  }
+
+  /** The user has chosen between two versions of a note (see sender.ts). */
+  async function decide(
+    carryOut: (account: SenderAccount) => Promise<Decision>,
+  ): Promise<Decision> {
+    // Known already. Asking again could take a while.
+    if (!connection.isOnline()) return 'unreachable';
+    const check = await identify();
+    if (check.kind === 'signed-out') return 'sign-in';
+    if (check.kind === 'unknown') {
+      return connection.isOnline() ? 'later' : 'unreachable';
+    }
+    const { owner, cookies } = check;
+    const result = await carryOut({ owner: owner.id, cookies });
+    if (result === 'unreachable') connection.lost();
+    if (result === 'done') {
+      await atMost(SHOW_WITHIN_MS, options.refreshPages());
+    }
+    return result;
   }
 
   /** Finds out who is signed in, then goes on with what is waiting for them. */
@@ -691,6 +888,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
                 : SYNC_EVERY_UNUSED_MS,
         );
         changedMeanwhile = false;
+        options.onSynced?.();
       });
     return syncing;
   }
@@ -719,6 +917,12 @@ export function createOfflineMode(options: OfflineModeOptions) {
         isStored ? NOTE_REFRESH_AGAIN_MS : NOTE_REFRESH_MS,
       ),
     );
+  }
+
+  function canCapture(): boolean {
+    // Perhaps another program was only in the way when the app started.
+    if (!outbox.canStore()) void outbox.open().catch(() => {});
+    return reader !== undefined && outbox.canStore();
   }
 
   session.cookies.on('changed', (_event, cookie, cause, removed) => {
@@ -768,12 +972,21 @@ export function createOfflineMode(options: OfflineModeOptions) {
       return true;
     },
 
-    /** The first page is on screen (or failed): go on with the network from here. */
-    opened(): void {
+    /**
+     * The first page is on screen (or failed): go on with the network from here. Only the frame of
+     * the main window is watched (onFrameOutdated).
+     */
+    opened(isMainWindow = true): void {
       // Where the page came from counts, not what the mode has become while it was loading.
       const served = servedFrame;
       servedFrame = undefined;
       if (mode === 'offline') return;
+      if (!isMainWindow) {
+        if (served === undefined) return;
+        pagesAreOld = true;
+        void sendNotes();
+        return;
+      }
       if (served !== undefined) {
         openedFrame = served;
         pagesAreOld = true;
@@ -803,6 +1016,32 @@ export function createOfflineMode(options: OfflineModeOptions) {
     /** The connection is gone: the copy answers from now on. */
     connectionLost(): void {
       connection.lost();
+    },
+
+    /** The page has heard from the system whether there is a network. */
+    networkChanged(up: boolean): void {
+      networkUpInPage = up;
+      clearTimeout(networkTimer);
+      networkTimer = setTimeout(() => {
+        networkUpInPage = undefined;
+        reportStatus();
+      }, TRUST_PAGE_MS);
+      if (up) void connection.hint();
+      else connection.lost();
+      reportStatus();
+    },
+
+    /** Asks Notesploy once whether it is there. 'server' is an error of its own. */
+    async reach(): Promise<'yes' | 'server' | 'no'> {
+      const { status: code, body } = await getSession('', PATIENT_PROBE_MS);
+      if (isOwnAnswer(code, body)) return 'yes';
+      return code >= 500 ? 'server' : 'no';
+    },
+
+    /** A note's page data as it is kept here, for a page that has waited long enough. */
+    async storedNote(address: string): Promise<string | undefined> {
+      const url = URL.parse(address, appOrigin);
+      return url?.origin === appOrigin ? respond.storedNote(url) : undefined;
     },
 
     /**
@@ -840,6 +1079,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
       noteId: string,
       saved: { text: string; revision: number },
     ): Promise<void> {
+      savedByPages.set(noteId, hash(saved.text));
       const named = noteIdFrom(dataPagePath(pathname) ?? pathname);
       const threadId = await threadOf(noteId, named);
       if (threadId !== undefined) await sync.noteSaved(threadId, noteId, saved);
@@ -872,10 +1112,15 @@ export function createOfflineMode(options: OfflineModeOptions) {
     /** Whether a page that failed to load can be shown from the copy instead. */
     canShowPages: () => reader !== undefined && copy.has(LIBRARY_DOCUMENT),
 
-    /** The page to open inside the app now that the Library has loaded. */
-    takePendingPath(): string | undefined {
-      const path = pendingPath;
-      pendingPath = undefined;
+    /**
+     * The page to open inside a window now that the Library has loaded in it. `asked` are the
+     * addresses this window has asked for; without them, it is the latest of all.
+     */
+    takePendingPath(asked?: readonly string[]): string | undefined {
+      const isAsked = (path: string) =>
+        asked === undefined || asked.includes(path.split('#')[0]);
+      const path = pendingPaths.findLast(isAsked);
+      pendingPaths = pendingPaths.filter((one) => !isAsked(one));
       return path;
     },
 
@@ -894,43 +1139,95 @@ export function createOfflineMode(options: OfflineModeOptions) {
       }
     },
 
-    canCapture(): boolean {
-      // Perhaps another program was only in the way when the app started.
-      if (!outbox.canStore()) void outbox.open().catch(() => {});
-      return reader !== undefined && outbox.canStore();
+    canCapture,
+
+    /** What quick capture shows. Asks who is signed in if that is not known, but not for long. */
+    async captureAccess(): Promise<CaptureAccess> {
+      await outbox.open().catch(() => {});
+      if (canCapture()) return 'form';
+      if ((await account.cookieHash()) === null) return 'sign-in';
+      let timer: NodeJS.Timeout | undefined;
+      const check = await Promise.race([
+        identify().catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), ACCESS_WITHIN_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (canCapture()) return 'form';
+      if (check?.kind === 'signed-out') return 'sign-in';
+      // The form can wait for the answer. Without a place for the text there is only the page.
+      return outbox.canStore() ? 'form' : 'page';
     },
 
-    /** Keeps a capture made in the shell's own window. Rejects when it cannot be stored. */
-    async capture(input: {
-      mode: Capture['mode'];
-      body: Record<string, string>;
-    }): Promise<void> {
+    /**
+     * Saves a capture made in the shell's own window. It is on disk before anything is sent.
+     * Resolves to what became of it, after a few seconds at most. Rejects when it cannot be
+     * stored. `isOpen` tells whether the window still has the text if the server refuses it.
+     */
+    async capture(
+      input: { mode: Capture['mode']; body: Record<string, string> },
+      isOpen: () => boolean = () => true,
+    ): Promise<CaptureResult> {
       if (reader === undefined) throw new Error('Nobody is signed in.');
-      await outbox.putCapture({ ...input, id: randomUUID(), owner: reader });
-      if (connection.isOnline()) sendWaiting();
+      const item = { ...input, id: randomUUID(), owner: reader };
+      if (!connection.isOnline()) {
+        await outbox.putCapture(item);
+        return { state: 'waiting' };
+      }
+      const result = results.follow(item.id, isOpen);
+      try {
+        await outbox.putCapture(item);
+      } catch (error) {
+        results.drop(item.id);
+        throw error;
+      }
+      sendWaiting();
+      return result;
     },
 
     /** Changes that wait for the user's decision. */
     attention: (): OutboxItem[] =>
-      items().filter((item) => item.state !== 'waiting'),
+      items().filter(
+        ({ id, state }) => state !== 'waiting' && !results.isFollowed(id),
+      ),
+    /** Texts the user decided against in the last 30 days, the latest first. */
+    kept: (): readonly OutboxItem[] =>
+      reader === undefined ? [] : outbox.kept(reader),
+    /** The title of the note an item belongs to, if this computer knows it. */
+    titleOf: async (item: OutboxItem): Promise<string | undefined> =>
+      item.kind === 'note'
+        ? (item.title ??
+          (await titleInCopy(item.threadId).catch(() => undefined)))
+        : undefined,
 
-    async useMine(id: string): Promise<boolean> {
-      const check = await identify();
-      if (check.kind !== 'signed-in') return false;
-      const sent = await sender.sendAnyway(id, check.cookies);
-      if (sent) await options.refreshPages();
-      return sent;
+    useMine: (id: string) =>
+      decide((account) => sender.sendAnyway(id, account)),
+    keepOther: (id: string) =>
+      decide((account) => sender.keepOther(id, account)),
+    keepBoth: (id: string) => decide((account) => sender.keepBoth(id, account)),
+
+    /** Takes the question away. The text can be copied for another 30 days. */
+    giveUp: (id: string, gaveUp?: GivenUp): Promise<void> =>
+      outbox.giveUp(id, gaveUp),
+
+    /** The month's notes are used up, but a link can still be kept as a link. */
+    async saveAsBookmark(id: string): Promise<void> {
+      const item = outbox.get(id);
+      if (item?.kind !== 'capture' || !item.body.sourceUrl) return;
+      const { sourceUrl, collectionId, ...rest } = item.body;
+      await outbox.putCapture({
+        id: randomUUID(),
+        owner: item.owner,
+        mode: 'bookmark',
+        body: { sourceUrl, ...(collectionId ? { collectionId } : {}) },
+        spaceId: item.spaceId,
+      });
+      // Only once the link is on disk under its new key.
+      if (rest.pastedText === undefined) await outbox.remove(id);
+      else await outbox.giveUp(id);
+      if (connection.isOnline()) sendWaiting();
     },
-
-    async keepOther(id: string): Promise<boolean> {
-      const check = await identify();
-      if (check.kind !== 'signed-in') return false;
-      const kept = await sender.keepOther(id, check.cookies);
-      if (kept) await options.refreshPages();
-      return kept;
-    },
-
-    discard: (id: string): Promise<void> => outbox.remove(id),
 
     async tryAgain(id: string): Promise<void> {
       const item = outbox.get(id);
@@ -942,12 +1239,26 @@ export function createOfflineMode(options: OfflineModeOptions) {
         await outbox.update(id, (draft) => {
           draft.state = 'waiting';
           draft.reason = undefined;
+          draft.setAsideAt = undefined;
           draft.attempts = undefined;
           draft.notBefore = undefined;
           if (draft.kind === 'note') draft.retried = true;
         });
       }
       if (connection.isOnline()) sendWaiting();
+    },
+
+    tryNow,
+
+    /** Somebody has chosen to sign out, so nobody has to be told that they are signed out. */
+    signingOut(): void {
+      signOutWantedAt = now();
+    },
+
+    /** Somebody is waiting for the connection. Resolves to whether it is there in time. */
+    async reconnect(withinMs: number): Promise<boolean> {
+      await atMost(withinMs, connection.hint());
+      return connection.isOnline();
     },
 
     status,
@@ -957,8 +1268,15 @@ export function createOfflineMode(options: OfflineModeOptions) {
     }),
     /** The user asked for it, so a connection that seemed lost is tried again first. */
     async updateNow(): Promise<boolean> {
-      await connection.hint();
-      return syncNow();
+      updating = true;
+      reportStatus();
+      try {
+        await connection.hint();
+        return await syncNow();
+      } finally {
+        updating = false;
+        reportStatus();
+      }
     },
     syncNow,
 
@@ -981,6 +1299,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
       clearTimeout(sendTimer);
       clearTimeout(checkTimer);
       clearTimeout(holdTimer);
+      clearTimeout(networkTimer);
       for (const timer of noteTimers.values()) clearTimeout(timer);
       await copy.save();
     },

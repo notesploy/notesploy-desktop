@@ -1,3 +1,4 @@
+import { SITE_ROOT_MESSAGE } from '../capture-input';
 import {
   addAttempts,
   type Capture,
@@ -5,6 +6,7 @@ import {
   type Outbox,
   type OutboxItem,
 } from './outbox';
+import { NOTE_LIMIT } from './responder';
 
 // Sends what is in the outbox. Two rules decide everything here: a note is only replaced when
 // nobody else has changed it since, and a capture is only taken off the list with proof that it
@@ -36,9 +38,38 @@ export interface SenderDeps {
     noteId: string,
     saved: { text: string; revision: number },
   ): Promise<void>;
+  /** The server has this capture now. Called before it leaves the outbox. */
+  captureSaved?(id: string, threadId: string): void;
+  /** The title of a note from the copy, for when the server no longer has it. */
+  titleOf?(threadId: string): Promise<string | undefined>;
+  /** Whether this app itself has saved that text last, from any of its windows. */
+  isFromHere?(noteId: string, textHash: string): boolean;
   hash(text: string): string;
   now(): number;
 }
+
+/** Whose changes, and the cookies they were checked with. */
+export interface SenderAccount {
+  owner: string;
+  cookies: string;
+}
+
+/** What became of a decision between two versions. Only 'done' takes the question away. */
+export type Decision =
+  | 'done'
+  /** The other version is a new one, which the user has to see first. */
+  | 'changed'
+  /** The note no longer exists. The item is 'refused' now and has both texts. */
+  | 'gone'
+  | 'unreachable'
+  /** The server does not take this text. */
+  | 'refused'
+  /** Both versions do not fit into one note. */
+  | 'too-long'
+  /** Nobody is signed in, or somebody else. */
+  | 'sign-in'
+  /** A fault of the server or of the disk. The same decision may well work soon. */
+  | 'later';
 
 /** Why a pass ended with something still waiting. */
 export type Stopped =
@@ -59,6 +90,8 @@ const KEY_LIFETIME_MS = DAY_MS - 60_000;
 const DEFAULT_PAUSE_MS = 60_000;
 const LONGEST_PAUSE_MS = 60 * 60_000;
 const FAULTS_ALLOWED = 8;
+// The text itself is the reason, so the same one is never accepted.
+const TEXT_REFUSED = [400, 413, 422];
 
 class Unreachable extends Error {}
 
@@ -83,6 +116,24 @@ function findNote(
     : undefined;
 }
 
+const titleIn = ({ data }: ApiAnswer): string | undefined => {
+  const title = (data as { title?: unknown } | undefined)?.title;
+  return typeof title === 'string' && title.trim() !== '' ? title : undefined;
+};
+
+/**
+ * Two versions in one note, the other one first. The empty lines matter: the text is Markdown, and
+ * without them the divider would make a heading of the line above it.
+ */
+export function bothVersions(other: string, mine: string): string {
+  const [first, second] = [
+    other.trimEnd(),
+    mine.replace(/^(?:[^\S\n]*\n)+/, ''),
+  ];
+  if (first === '' || second.trim() === '') return first || second;
+  return `${first}\n\n---\n\n${second}`;
+}
+
 /** Whether an answer concerns everything that is waiting, not only the item it was about. */
 function endOfPass(answer: ApiAnswer): Stopped | undefined {
   const code = errorCode(answer.data);
@@ -96,10 +147,18 @@ function endOfPass(answer: ApiAnswer): Stopped | undefined {
   return undefined;
 }
 
+/** What an answer without a usable note means for the decision. */
+function troubleIn(answer: ApiAnswer): Decision {
+  return endOfPass(answer)?.why === 'sign-in' ? 'sign-in' : 'later';
+}
+
 export function createSender({
   outbox,
   request,
   noteSaved,
+  captureSaved,
+  titleOf,
+  isFromHere,
   hash,
   now,
 }: SenderDeps) {
@@ -113,11 +172,21 @@ export function createSender({
       throw new Unreachable();
     });
 
+  /** The user is asked about this item. For a note, they have to know which one it is. */
+  async function refuse(id: string, reason: string): Promise<void> {
+    const item = outbox.get(id);
+    const title =
+      item?.kind === 'note'
+        ? await titleOf?.(item.threadId).catch(() => undefined)
+        : undefined;
+    await outbox.setAside(id, 'refused', reason, undefined, title);
+  }
+
   /** The item waits, longer each time, and does not hold up the others. */
   async function postpone(id: string, answer?: ApiAnswer): Promise<void> {
     const attempts = outbox.get(id)?.attempts ?? 0;
     if (attempts + 1 >= FAULTS_ALLOWED) {
-      await outbox.setAside(id, 'refused', NOT_ACCEPTED);
+      await refuse(id, NOT_ACCEPTED);
       return;
     }
     const pause = Math.min(DEFAULT_PAUSE_MS * 2 ** attempts, LONGEST_PAUSE_MS);
@@ -147,18 +216,6 @@ export function createSender({
       body: { expectedRevision: revision, text },
     });
 
-  /** After a decision of the user. The copy must not go on showing the version they gave up. */
-  async function isDecided(
-    { id, threadId, noteId }: NoteEdit,
-    text: string,
-    revision: unknown,
-  ): Promise<void> {
-    if (typeof revision === 'number') {
-      await noteSaved(threadId, noteId, { text, revision }).catch(() => {});
-    }
-    await outbox.remove(id);
-  }
-
   async function isSaved(item: NoteEdit, revision: number): Promise<void> {
     const { threadId, noteId, text } = item;
     await noteSaved(threadId, noteId, { text, revision }).catch(() => {});
@@ -176,7 +233,7 @@ export function createSender({
       const current = await readNote(item, cookies);
       const note = findNote(current, item.noteId);
       if (note === null) {
-        await outbox.setAside(id, 'refused', NOTE_GONE);
+        await refuse(id, NOTE_GONE);
         return undefined;
       }
       if (note === undefined) {
@@ -195,7 +252,15 @@ export function createSender({
           note.revision === outbox.ownSave(item.noteId)?.revision) ||
         item.attempted.includes(hash(note.text));
       if (!unchangedByOthers) {
-        await outbox.setAside(id, 'conflict', NOTE_CHANGED, note.text);
+        const title = titleIn(current);
+        await outbox.setAside(
+          id,
+          'conflict',
+          NOTE_CHANGED,
+          note.text,
+          title,
+          isFromHere?.(item.noteId, hash(note.text)),
+        );
         return undefined;
       }
 
@@ -213,12 +278,12 @@ export function createSender({
       }
       // Changed between the two requests: read it again.
       if (saved.status === 409) continue;
-      if ([400, 413, 422].includes(saved.status)) {
-        await outbox.setAside(id, 'refused', NOT_ACCEPTED);
+      if (TEXT_REFUSED.includes(saved.status)) {
+        await refuse(id, NOT_ACCEPTED);
         return undefined;
       }
       if (saved.status === 404) {
-        await outbox.setAside(id, 'refused', NOTE_GONE);
+        await refuse(id, NOTE_GONE);
         return undefined;
       }
       const stopped = endOfPass(saved);
@@ -303,6 +368,7 @@ export function createSender({
       (answer.status === 201 || answer.status === 202) &&
       typeof threadId === 'string'
     ) {
+      captureSaved?.(item.id, threadId);
       await outbox.remove(item.id);
       if (item.spaceId) {
         // The note is saved either way. Its Space can be set by hand if this fails.
@@ -341,7 +407,9 @@ export function createSender({
       await postpone(item.id, answer);
       return undefined;
     }
-    await outbox.setAside(item.id, 'refused', NOT_ACCEPTED);
+    const reason =
+      code === 'INVALID_SOURCE_URL' ? SITE_ROOT_MESSAGE : NOT_ACCEPTED;
+    await outbox.setAside(item.id, 'refused', reason);
     return undefined;
   }
 
@@ -389,75 +457,170 @@ export function createSender({
       : undefined;
   }
 
+  /**
+   * The other version may be from another window of this app and still wait here itself. The server
+   * has to get it first. Its old text would look like a third version, and a newer one.
+   */
+  async function sendOtherWindow(
+    id: string,
+    owner: string,
+    cookies: string,
+  ): Promise<Decision | undefined> {
+    const item = outbox.get(id);
+    if (item?.kind !== 'note' || !item.otherWindow || item.owner !== owner) {
+      return undefined;
+    }
+    const other = outbox
+      .items(owner)
+      .find(
+        (one): one is NoteEdit =>
+          one.kind === 'note' &&
+          one.state === 'waiting' &&
+          one.noteId === item.noteId,
+      );
+    if (!other) return undefined;
+    const stopped = await sendNote(other, cookies);
+    if (stopped?.why === 'sign-in') return 'sign-in';
+    return outbox.get(other.id)?.state === 'waiting' ? 'later' : undefined;
+  }
+
+  /**
+   * Carries out what the user decided about the two versions they were shown. Until the server has
+   * the chosen one, both texts stay where they are, on disk. Then the question and the version that
+   * was given up change places in one write (see outbox.settle). Whatever stops this in between,
+   * the user is asked again and nothing is missing.
+   */
+  async function decide(
+    id: string,
+    { owner, cookies }: SenderAccount,
+    choice: 'mine' | 'other' | 'both',
+  ): Promise<Decision> {
+    const stopped = await sendOtherWindow(id, owner, cookies);
+    if (stopped) return stopped;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const item = outbox.get(id);
+      // Longer text from the same editor has taken its place.
+      if (item?.kind !== 'note' || item.state !== 'conflict') return 'changed';
+      // Someone else would be told that the note does not exist.
+      if (item.owner !== owner) return 'sign-in';
+      const { text: mine, otherText: other } = item;
+      const wanted =
+        choice === 'mine'
+          ? mine
+          : choice === 'other'
+            ? other
+            : bothVersions(other ?? '', mine);
+      if (choice === 'both' && (wanted?.length ?? 0) > NOTE_LIMIT) {
+        return 'too-long';
+      }
+
+      const current = await readNote(item, cookies);
+      const note = findNote(current, item.noteId);
+      if (note === null) {
+        const title = await titleOf?.(item.threadId).catch(() => undefined);
+        await outbox.update<NoteEdit>(id, (draft) => {
+          draft.state = 'refused';
+          draft.reason = NOTE_GONE;
+          draft.title ??= title;
+        });
+        return 'gone';
+      }
+      if (note === undefined) return troubleIn(current);
+
+      const isOwn =
+        note.text === mine || item.attempted.includes(hash(note.text));
+      let revision: number | undefined;
+      let inNote = note.text;
+      if (note.text === wanted) {
+        revision = note.revision;
+      } else if (note.text !== other && !isOwn) {
+        // A version nobody here has seen. It is what the user wants if they want the other one.
+        if (choice !== 'other') {
+          await outbox.update<NoteEdit>(id, (draft) => {
+            draft.otherText = note.text;
+            draft.isOtherFromHere = isFromHere?.(item.noteId, hash(note.text));
+          });
+          return 'changed';
+        }
+      } else if (wanted !== undefined) {
+        if (choice === 'both') {
+          // Should the answer be lost, this text on the server is not somebody else's.
+          await outbox.update<NoteEdit>(id, (draft) =>
+            addAttempts(draft, [hash(wanted)]),
+          );
+        }
+        const saved = await saveNote(item, note.revision, cookies, wanted);
+        const answer = saved.data as { revision?: unknown } | undefined;
+        if (TEXT_REFUSED.includes(saved.status)) return 'refused';
+        // Changed or deleted between the two requests: read it again.
+        if (saved.status === 409 || saved.status === 404) continue;
+        if (saved.status !== 200 || typeof answer?.revision !== 'number') {
+          return troubleIn(saved);
+        }
+        revision = answer.revision;
+        inNote = wanted;
+      }
+
+      if (revision !== undefined && wanted !== undefined) {
+        // The copy must not go on showing the version they gave up.
+        await noteSaved(item.threadId, item.noteId, {
+          text: wanted,
+          revision,
+        }).catch(() => {});
+      }
+      const gaveUp = { mine: 'other', other: 'mine', both: undefined } as const;
+      const isSettled = await outbox.settle(item, inNote, gaveUp[choice]);
+      return isSettled ? 'done' : 'changed';
+    }
+    return 'later';
+  }
+
+  const decided = (
+    id: string,
+    account: SenderAccount,
+    choice: 'mine' | 'other' | 'both',
+  ): Promise<Decision> =>
+    decide(id, account, choice).catch((error) =>
+      error instanceof Unreachable ? 'unreachable' : 'later',
+    );
+
   return {
     send,
 
-    /**
-     * The user chose their own version of a note over the one they were shown. When the server has
-     * yet another one by now, that one is kept for them to look at, and this resolves to false.
-     */
-    async sendAnyway(id: string, cookies: string): Promise<boolean> {
-      const item = outbox.get(id);
-      if (item?.kind !== 'note') return false;
-      try {
-        const note = findNote(await readNote(item, cookies), item.noteId);
-        if (!note) return false;
-        if (note.text === item.text) {
-          await isDecided(item, note.text, note.revision);
-          return true;
-        }
-        if (
-          note.text !== item.otherText &&
-          !item.attempted.includes(hash(note.text))
-        ) {
-          await outbox.update<NoteEdit>(id, (draft) => {
-            draft.otherText = note.text;
-          });
-          return false;
-        }
-        const saved = await saveNote(item, note.revision, cookies);
-        if (saved.status !== 200) return false;
-        const { revision } = (saved.data ?? {}) as { revision?: unknown };
-        await isDecided(item, item.text, revision);
-        return true;
-      } catch {
-        return false;
-      }
+    /** When the next item is due, if everything that waits has been put off. */
+    nextTry(owner: string): number | undefined {
+      const times = outbox
+        .items(owner)
+        .filter((item) => item.state === 'waiting')
+        .map(dueAt);
+      const next = Math.min(...times);
+      return times.length > 0 && next > now() ? next : undefined;
+    },
+
+    /** The user does not want to wait. */
+    async makeDue(owner: string): Promise<void> {
+      pausedUntil.note = 0;
+      pausedUntil.capture = 0;
+      await outbox.makeDue(owner);
     },
 
     /**
-     * The user chose the other version. It is normally what the server has. Should our own text
-     * have replaced it meanwhile, it is put back first. Resolves to false when that is not known.
+     * The user chose their own version of a note over the one they were shown. When the server has
+     * yet another one by now, that one is kept for them to look at.
      */
-    async keepOther(id: string, cookies: string): Promise<boolean> {
-      const item = outbox.get(id);
-      if (item?.kind !== 'note') return false;
-      try {
-        const note = findNote(await readNote(item, cookies), item.noteId);
-        if (note === undefined) return false;
-        if (
-          note &&
-          item.otherText !== undefined &&
-          note.text !== item.otherText &&
-          (note.text === item.text || item.attempted.includes(hash(note.text)))
-        ) {
-          const saved = await saveNote(
-            item,
-            note.revision,
-            cookies,
-            item.otherText,
-          );
-          if (saved.status !== 200) return false;
-          const { revision } = (saved.data ?? {}) as { revision?: unknown };
-          await isDecided(item, item.otherText, revision);
-          return true;
-        }
-        await outbox.remove(id);
-        return true;
-      } catch {
-        return false;
-      }
-    },
+    sendAnyway: (id: string, account: SenderAccount) =>
+      decided(id, account, 'mine'),
+
+    /**
+     * The user chose the other version. It is normally what the server has. Should our own text
+     * have replaced it meanwhile, it is put back first.
+     */
+    keepOther: (id: string, account: SenderAccount) =>
+      decided(id, account, 'other'),
+
+    /** Both texts go into the note, one below the other. */
+    keepBoth: (id: string, account: SenderAccount) =>
+      decided(id, account, 'both'),
   };
 }
 

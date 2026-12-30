@@ -2,7 +2,12 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createOutbox, type NoteEdit, type Outbox } from './outbox';
+import {
+  CHANGED_IN_OTHER_WINDOW,
+  createOutbox,
+  type NoteEdit,
+  type Outbox,
+} from './outbox';
 import {
   openSealedFolder,
   type KeyVault,
@@ -50,7 +55,12 @@ async function start(
 function type(
   outbox: Outbox,
   text: string,
-  { owner = 'anna', noteId = 'n1', baseRevision = 5 } = {},
+  {
+    owner = 'anna',
+    noteId = 'n1',
+    baseRevision = 5,
+    from = undefined as string | undefined,
+  } = {},
 ) {
   time += 1_000;
   return outbox.putNote({
@@ -60,6 +70,7 @@ function type(
     baseRevision,
     text,
     attempted: [`hash of ${text}`],
+    from: from && `hash of ${from}`,
   });
 }
 
@@ -102,6 +113,66 @@ describe('createOutbox', () => {
       '<https://example.com/a>',
       'other note',
     ]);
+  });
+
+  describe('with the same note open in two windows', () => {
+    const notes = (outbox: Outbox) => outbox.items('anna') as NoteEdit[];
+
+    it('goes on with one entry while each window has seen the other’s text', async () => {
+      const { outbox } = await start();
+      await type(outbox, 'a', { from: 'server' });
+      await type(outbox, 'a b', { from: 'a' });
+      await type(outbox, 'a b c', { from: 'a b' });
+      expect(texts(outbox)).toEqual(['a b c']);
+      expect(notes(outbox)[0].state).toBe('waiting');
+    });
+
+    it('keeps both texts when one has not', async () => {
+      const { outbox } = await start();
+      await type(outbox, 'from the first', { from: 'server' });
+      await type(outbox, 'from the second', { from: 'server' });
+      expect(notes(outbox)).toMatchObject([
+        { text: 'from the first', state: 'waiting' },
+        {
+          text: 'from the second',
+          state: 'conflict',
+          reason: CHANGED_IN_OTHER_WINDOW,
+          otherText: 'from the first',
+        },
+      ]);
+    });
+
+    it('asks once, however long both go on typing', async () => {
+      const { outbox } = await start();
+      await type(outbox, 'first', { from: 'server' });
+      await type(outbox, 'second', { from: 'server' });
+      await type(outbox, 'first, more', { from: 'first' });
+      await type(outbox, 'second, more', { from: 'second' });
+      // The first one has been sent meanwhile.
+      await outbox.noteSaved('note:anna:n1', 'first, more', 6);
+      await type(outbox, 'second, even more', { from: 'second, more' });
+      expect(texts(outbox)).toEqual(['second, even more']);
+      expect(notes(outbox)[0].state).toBe('conflict');
+    });
+
+    it('does not take what the other window saved for its own', async () => {
+      const { outbox } = await start();
+      await type(outbox, 'first', { from: 'server' });
+      await outbox.noteSaved('note:anna:n1', 'first', 6);
+      await type(outbox, 'second', { from: 'server' });
+      // The sender then asks when the server has any other text than the one of revision 5.
+      expect(notes(outbox)).toMatchObject([
+        { text: 'second', state: 'waiting', retried: true },
+      ]);
+    });
+
+    it('takes a text that the window has seen for its own', async () => {
+      const { outbox } = await start();
+      await type(outbox, 'first', { from: 'server' });
+      await outbox.noteSaved('note:anna:n1', 'first', 6);
+      await type(outbox, 'first, more', { from: 'first' });
+      expect(notes(outbox)[0].retried).toBeUndefined();
+    });
   });
 
   it('keeps one entry per note, with the revision it began with', async () => {
@@ -376,6 +447,124 @@ describe('createOutbox', () => {
         expect.objectContaining({ text: 'sent and more', state: 'conflict' }),
       ]);
     });
+  });
+
+  describe('texts the user gave up', () => {
+    const conflict = async () => {
+      const { outbox } = await start();
+      await type(outbox, 'mine');
+      await outbox.setAside('note:anna:n1', 'conflict', 'why', 'theirs', 'Tea');
+      return { outbox, id: outbox.items('anna')[0].id };
+    };
+
+    it('stay for 30 days, but neither wait nor need a decision', async () => {
+      const { outbox, id } = await conflict();
+      await outbox.giveUp(id, 'other');
+      expect(outbox.items('anna')).toEqual([]);
+      time += 30 * DAY - 1;
+      const { outbox: later } = await start();
+      expect(later.kept('anna')).toEqual([
+        expect.objectContaining({
+          state: 'kept',
+          title: 'Tea',
+          text: 'mine',
+          otherText: 'theirs',
+          gaveUp: 'other',
+        }),
+      ]);
+      expect(later.kept('ben')).toEqual([]);
+      time += 1;
+      // Also while the app goes on running, and from the disk with the next change.
+      expect(later.kept('anna')).toEqual([]);
+      await capture(later, 'key', 'https://example.com/a');
+      const stored = await fs.readFile(path.join(dir, 'items'));
+      expect((await start()).outbox.kept('anna')).toEqual([]);
+      expect(stored.length).toBeLessThan(500);
+    });
+
+    it('take the place of the question in one write', async () => {
+      const { outbox, id } = await conflict();
+      const seen = outbox.get(id) as NoteEdit;
+      expect(await outbox.settle(seen, 'theirs', 'mine')).toBe(true);
+      expect(outbox.items('anna')).toEqual([]);
+      expect(outbox.kept('anna')).toMatchObject([
+        { text: 'mine', otherText: 'theirs', gaveUp: 'mine', title: 'Tea' },
+      ]);
+    });
+
+    it.each(['other', undefined] as const)(
+      'leave text alone that was written since (%s)',
+      async (gaveUp) => {
+        const { outbox, id } = await conflict();
+        const seen = outbox.get(id) as NoteEdit;
+        await outbox.update<NoteEdit>(id, (item) => {
+          item.text = 'mine, longer';
+        });
+        expect(await outbox.settle(seen, 'mine', gaveUp)).toBe(false);
+        expect(outbox.items('anna')).toMatchObject([
+          { id, state: 'conflict', text: 'mine, longer', otherText: 'mine' },
+        ]);
+        expect(outbox.kept('anna')).toHaveLength(gaveUp ? 1 : 0);
+      },
+    );
+
+    it('keep the question when they cannot be written', async () => {
+      let isFull = false;
+      const { outbox } = await start((folder) => ({
+        ...folder,
+        write: async (...args) => {
+          if (isFull) throw DISK_FULL;
+          await folder.write(...args);
+        },
+      }));
+      await type(outbox, 'mine');
+      await outbox.setAside('note:anna:n1', 'conflict', 'why', 'theirs');
+      const [{ id }] = outbox.items('anna');
+      isFull = true;
+      await expect(outbox.giveUp(id)).rejects.toThrow('ENOSPC');
+      expect(outbox.items('anna')).toHaveLength(1);
+      expect(outbox.kept('anna')).toEqual([]);
+    });
+
+    it('do not stand in the way of the same capture or a new edit', async () => {
+      const { outbox } = await start();
+      await capture(outbox, 'key', 'https://example.com/a');
+      await outbox.setAside('key', 'refused', 'why');
+      await outbox.giveUp('key');
+      await capture(outbox, 'key', 'https://example.com/a');
+      await type(outbox, 'new');
+      expect(texts(outbox)).toEqual(['<https://example.com/a>', 'new']);
+      expect(outbox.kept('anna')).toHaveLength(1);
+    });
+
+    it('are listed with the latest first', async () => {
+      const { outbox } = await start();
+      for (const key of ['one', 'two']) {
+        await capture(outbox, key, `https://example.com/${key}`);
+        time += 1_000;
+        await outbox.giveUp(key);
+      }
+      expect(outbox.kept('anna')).toMatchObject([
+        { body: { sourceUrl: 'https://example.com/two' } },
+        { body: { sourceUrl: 'https://example.com/one' } },
+      ]);
+    });
+  });
+
+  it('makes everything due that waits, for one account', async () => {
+    const { outbox } = await start();
+    await capture(outbox, 'key', 'https://example.com/a');
+    await type(outbox, 'Ben’s', { owner: 'ben' });
+    for (const id of ['key', 'note:ben:n1']) {
+      await outbox.update(id, (item) => {
+        item.notBefore = time + DAY;
+        item.attempts = 3;
+      });
+    }
+    await outbox.makeDue('anna');
+    expect(outbox.items('anna')[0].notBefore).toBeUndefined();
+    expect(outbox.items('anna')[0].attempts).toBeUndefined();
+    expect(outbox.items('ben')[0].attempts).toBe(3);
   });
 
   describe('what the server has', () => {

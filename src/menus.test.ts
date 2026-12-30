@@ -4,7 +4,6 @@ import {
   buildAppMenuTemplate,
   buildContextMenuTemplate,
   HELP_URL,
-  REPORT_ISSUE_URL,
 } from './menus';
 
 type Item = MenuItemConstructorOptions;
@@ -22,8 +21,14 @@ function appOptions(
     onOpenSettings: vi.fn(),
     onBack: vi.fn(),
     onForward: vi.fn(),
+    onReload: vi.fn(),
     onFind: vi.fn(),
+    onFindNext: vi.fn(),
+    onFindPrevious: vi.fn(),
+    onZoom: vi.fn(),
     onOpenLink: vi.fn(),
+    onKeyboardShortcuts: vi.fn(),
+    onSendFeedback: vi.fn(),
     ...overrides,
   };
 }
@@ -33,6 +38,10 @@ function contextOptions(
 ) {
   return {
     isPackaged: true,
+    isOwnLink: (url: string) => url.startsWith('https://app.notesploy.com/'),
+    onOpenOwnLink: vi.fn(),
+    onOpenInNewWindow: vi.fn(),
+    spellingLanguages: (): Item[] => [],
     onOpenLink: vi.fn(),
     onCopyLink: vi.fn(),
     onInspect: vi.fn(),
@@ -155,22 +164,40 @@ describe('buildAppMenuTemplate on macOS', () => {
   });
 
   it('includes reload, zoom and fullscreen in the view menu', () => {
-    const template = buildAppMenuTemplate(appOptions());
-    const view = find(template, { label: 'View' }) as Item;
-    expect(find(view.submenu as Item[], { role: 'reload' })).toBeDefined();
-    expect(find(view.submenu as Item[], { role: 'forceReload' })).toBeDefined();
-    expect(
-      find(view.submenu as Item[], { role: 'togglefullscreen' }),
-    ).toBeDefined();
-    expect(find(view.submenu as Item[], { role: 'zoomIn' })?.accelerator).toBe(
-      'CmdOrCtrl+=',
-    );
-    expect(find(view.submenu as Item[], { role: 'zoomOut' })?.accelerator).toBe(
-      'CmdOrCtrl+-',
-    );
-    expect(
-      find(view.submenu as Item[], { role: 'resetZoom' })?.accelerator,
-    ).toBe('CmdOrCtrl+0');
+    const onReload = vi.fn();
+    const onZoom = vi.fn();
+    const options = appOptions({ onReload, onZoom });
+    const view = find(buildAppMenuTemplate(options), { label: 'View' }) as Item;
+    const items = view.submenu as Item[];
+    expect(find(items, { role: 'togglefullscreen' })).toBeDefined();
+    for (const [label, key] of [
+      ['Reload', 'CmdOrCtrl+R'],
+      ['Force reload', 'CmdOrCtrl+Shift+R'],
+      ['Actual size', 'CmdOrCtrl+0'],
+      ['Zoom in', 'CmdOrCtrl+='],
+      ['Zoom out', 'CmdOrCtrl+-'],
+    ]) {
+      const item = find(items, { label });
+      expect(item?.accelerator).toBe(key);
+      press(item);
+    }
+    expect(onReload.mock.calls).toEqual([[false], [true]]);
+    expect(onZoom.mock.calls).toEqual([['reset'], ['in'], ['out']]);
+  });
+
+  it('steps through the matches with Cmd+G and with F3', () => {
+    const options = appOptions();
+    const view = find(buildAppMenuTemplate(options), { label: 'View' }) as Item;
+    const items = view.submenu as Item[];
+    const byKey = (key: string) =>
+      items.find((item) => item.accelerator === key);
+    expect(byKey('CmdOrCtrl+G')?.label).toBe('Find next');
+    expect(byKey('CmdOrCtrl+Shift+G')?.label).toBe('Find previous');
+    for (const key of ['CmdOrCtrl+G', 'F3']) press(byKey(key));
+    expect(options.onFindNext).toHaveBeenCalledTimes(2);
+    for (const key of ['CmdOrCtrl+Shift+G', 'Shift+F3']) press(byKey(key));
+    expect(options.onFindPrevious).toHaveBeenCalledTimes(2);
+    expect(byKey('F3')?.visible).toBe(false);
   });
 
   it('opens the find bar from the View menu with Cmd+F', () => {
@@ -205,26 +232,42 @@ describe('buildAppMenuTemplate on macOS', () => {
     ).toBeUndefined();
   });
 
-  it('adds hidden zoom keys for Shift and the number pad after the visible ones', () => {
-    const view = find(buildAppMenuTemplate(appOptions()), {
-      label: 'View',
-    }) as Item;
-    const zoom = (view.submenu as Item[]).filter((item) =>
-      ['zoomIn', 'zoomOut', 'resetZoom'].includes(item.role ?? ''),
-    );
-    expect(
-      zoom.map((item) => [item.role, item.accelerator, item.visible !== false]),
-    ).toEqual([
-      ['resetZoom', 'CmdOrCtrl+0', true],
-      ['zoomIn', 'CmdOrCtrl+=', true],
-      ['zoomOut', 'CmdOrCtrl+-', true],
-      ['zoomIn', 'CmdOrCtrl+Plus', false],
-      ['zoomIn', 'CmdOrCtrl+numadd', false],
-      ['zoomOut', 'CmdOrCtrl+numsub', false],
-      ['resetZoom', 'CmdOrCtrl+num0', false],
-    ]);
-    for (const item of zoom.slice(3)) {
-      expect(item.acceleratorWorksWhenHidden).toBe(true);
+  it.each(['win32', 'darwin', 'linux'] as const)(
+    'has only items that Electron accepts on %s',
+    (platform) => {
+      const check = (items: Item[]) => {
+        for (const item of items) {
+          expect(
+            item.label !== undefined ||
+              item.role !== undefined ||
+              item.type === 'separator',
+            JSON.stringify(item),
+          ).toBe(true);
+          if (Array.isArray(item.submenu)) check(item.submenu);
+        }
+      };
+      check(buildAppMenuTemplate(appOptions({ platform })));
+    },
+  );
+
+  it('adds hidden zoom keys for Shift and the number pad', () => {
+    const options = appOptions();
+    const view = find(buildAppMenuTemplate(options), { label: 'View' }) as Item;
+    for (const [key, step] of [
+      ['CmdOrCtrl+Plus', 'in'],
+      ['CmdOrCtrl+numadd', 'in'],
+      ['CmdOrCtrl+numsub', 'out'],
+      ['CmdOrCtrl+num0', 'reset'],
+    ]) {
+      const item = (view.submenu as Item[]).find(
+        ({ accelerator }) => accelerator === key,
+      );
+      expect(item).toMatchObject({
+        visible: false,
+        acceleratorWorksWhenHidden: true,
+      });
+      press(item);
+      expect(options.onZoom).toHaveBeenLastCalledWith(step);
     }
   });
 
@@ -236,15 +279,24 @@ describe('buildAppMenuTemplate on macOS', () => {
     expect(find(dev, { role: 'toggleDevTools' })).toBeDefined();
   });
 
-  it('opens the help and issue links through onOpenLink', () => {
+  it('opens help in the browser, and the shortcuts and feedback in the app', () => {
     const options = appOptions();
     const template = buildAppMenuTemplate(options);
     press(find(template, { label: 'Notesploy help' }));
-    press(find(template, { label: 'Report an issue' }));
-    expect(options.onOpenLink).toHaveBeenNthCalledWith(1, HELP_URL);
-    expect(options.onOpenLink).toHaveBeenNthCalledWith(2, REPORT_ISSUE_URL);
-    expect(HELP_URL).toBe('https://notesploy.com');
-    expect(REPORT_ISSUE_URL.startsWith('mailto:')).toBe(true);
+    expect(options.onOpenLink).toHaveBeenCalledExactlyOnceWith(HELP_URL);
+    expect(HELP_URL).toBe('https://notesploy.com/support');
+    press(find(template, { label: 'Keyboard shortcuts' }));
+    expect(options.onKeyboardShortcuts).toHaveBeenCalledTimes(1);
+    press(find(template, { label: 'Send feedback…' }));
+    expect(options.onSendFeedback).toHaveBeenCalledTimes(1);
+  });
+
+  it('has no reload keys of other systems', () => {
+    const view = find(buildAppMenuTemplate(appOptions()), {
+      label: 'View',
+    }) as Item;
+    const keys = (view.submenu as Item[]).map((item) => item.accelerator);
+    expect(keys).not.toContain('F5');
   });
 });
 
@@ -282,12 +334,45 @@ describe('buildAppMenuTemplate on Windows and Linux', () => {
     expect(find(template, { label: 'Print…' })?.accelerator).toBe(
       'CmdOrCtrl+P',
     );
-    expect(find(template, { role: 'zoomIn' })?.accelerator).toBe('CmdOrCtrl+=');
+    expect(find(template, { label: 'Zoom in' })?.accelerator).toBe(
+      'CmdOrCtrl+=',
+    );
     expect(find(template, { role: 'toggleDevTools' })).toBeDefined();
     press(find(template, { label: 'Quick capture…' }));
     press(find(template, { label: 'Print…' }));
     expect(options.onQuickCapture).toHaveBeenCalledTimes(1);
     expect(options.onPrint).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['win32', 'linux'] as const)(
+    'reloads with F5 as well, as a browser does, on %s',
+    (platform) => {
+      const options = appOptions({ platform });
+      const view = find(buildAppMenuTemplate(options), {
+        label: 'View',
+      }) as Item;
+      for (const [key, ignoringCache] of [
+        ['F5', false],
+        ['CmdOrCtrl+F5', true],
+      ]) {
+        const item = (view.submenu as Item[]).find(
+          ({ accelerator }) => accelerator === key,
+        );
+        expect(item?.visible).toBe(false);
+        press(item);
+        expect(options.onReload).toHaveBeenLastCalledWith(ignoringCache);
+      }
+    },
+  );
+
+  it('can be quit with Ctrl+Q on Linux, where there may be no tray', () => {
+    const quitOn = (platform: NodeJS.Platform) =>
+      find(buildAppMenuTemplate(appOptions({ platform })), { role: 'quit' });
+    expect(quitOn('linux')).toMatchObject({
+      label: 'Quit Notesploy',
+      accelerator: 'Ctrl+Q',
+    });
+    expect(quitOn('win32')).toBeUndefined();
   });
 
   it('hides toggleDevTools in packaged Windows builds', () => {
@@ -300,15 +385,14 @@ describe('buildAppMenuTemplate on Windows and Linux', () => {
 
 describe('buildAppMenuTemplate on every platform', () => {
   it.each(['darwin', 'win32', 'linux'] as const)(
-    'offers the offline copy and gives quick capture no menu key on %s',
+    'offers the offline copy, and quick capture with a key of its own, on %s',
     (platform) => {
       const options = appOptions({ platform });
       const template = buildAppMenuTemplate(options);
       press(find(template, { label: 'Offline copy…' }));
       expect(options.onOfflineCopy).toHaveBeenCalledTimes(1);
-      // The global shortcut already covers it.
       const capture = find(template, { label: 'Quick capture…' });
-      expect(capture?.accelerator).toBeUndefined();
+      expect(capture?.accelerator).toBe('CmdOrCtrl+N');
     },
   );
 
@@ -369,6 +453,37 @@ describe('buildContextMenuTemplate', () => {
     expect(options.onAddToDictionary).toHaveBeenCalledWith('notsploy');
   });
 
+  it('says so when there are no suggestions', () => {
+    const items = buildContextMenuTemplate(
+      params({ isEditable: true, misspelledWord: 'xqzt' }),
+      contextOptions(),
+    );
+    expect(labels(items).slice(0, 2)).toEqual([
+      'No suggestions',
+      'Add to dictionary',
+    ]);
+    expect(items[0].enabled).toBe(false);
+  });
+
+  it('offers the spelling languages in editable fields, where there are any', () => {
+    const languages: Item[] = [{ label: 'German', type: 'checkbox' }];
+    const options = contextOptions({ spellingLanguages: () => languages });
+    const field = params({ isEditable: true, spellcheckEnabled: true });
+    const items = buildContextMenuTemplate(field, options);
+    expect(items.at(-1)).toEqual({ label: 'Spelling', submenu: languages });
+    const unchecked = params({ isEditable: true, spellcheckEnabled: false });
+    for (const other of [params(), unchecked]) {
+      expect(
+        find(buildContextMenuTemplate(other, options), { label: 'Spelling' }),
+      ).toBeUndefined();
+    }
+    expect(
+      find(buildContextMenuTemplate(field, contextOptions()), {
+        label: 'Spelling',
+      }),
+    ).toBeUndefined();
+  });
+
   it('skips spelling items when the field is not editable', () => {
     const items = buildContextMenuTemplate(
       params({
@@ -398,6 +513,10 @@ describe('buildContextMenuTemplate', () => {
     expect(find(items, { role: 'cut' })?.enabled).toBe(false);
     expect(find(items, { role: 'copy' })?.enabled).toBe(true);
     expect(find(items, { role: 'paste' })?.enabled).toBe(true);
+    expect(find(items, { label: 'Paste as plain text' })).toMatchObject({
+      role: 'pasteAndMatchStyle',
+      enabled: true,
+    });
     expect(find(items, { role: 'selectAll' })?.enabled).toBe(true);
   });
 
@@ -416,6 +535,7 @@ describe('buildContextMenuTemplate', () => {
       'cut',
       'copy',
       'paste',
+      'Paste as plain text',
       'selectAll',
     ]);
     expect(find(items, { role: 'undo' })?.enabled).toBe(true);
@@ -443,6 +563,22 @@ describe('buildContextMenuTemplate', () => {
     press(find(items, { label: 'Copy link address' }));
     expect(options.onOpenLink).toHaveBeenCalledWith(url);
     expect(options.onCopyLink).toHaveBeenCalledWith(url);
+  });
+
+  it('opens the app’s own links in the app, or in a window beside it', () => {
+    const options = contextOptions();
+    const url = 'https://app.notesploy.com/threads/1';
+    const items = buildContextMenuTemplate(params({ linkURL: url }), options);
+    expect(labels(items)).toEqual([
+      'Open link',
+      'Open link in new window',
+      'Copy link address',
+    ]);
+    press(find(items, { label: 'Open link' }));
+    expect(options.onOpenOwnLink).toHaveBeenCalledWith(url);
+    press(find(items, { label: 'Open link in new window' }));
+    expect(options.onOpenInNewWindow).toHaveBeenCalledWith(url);
+    expect(options.onOpenLink).not.toHaveBeenCalled();
   });
 
   it.each([

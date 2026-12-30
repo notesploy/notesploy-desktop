@@ -7,6 +7,7 @@ import {
   FIND_BAR_STATE_CHANNEL,
   findBarBounds,
   findBarUrl,
+  isListPage,
   matchCounter,
   MAX_QUERY_LENGTH,
   parseFindBarRequest,
@@ -29,7 +30,6 @@ class FakeContents extends EventEmitter {
 
 class FakePage extends EventEmitter {
   requestId = 0;
-  zoom = 0;
   findInPage = vi.fn(
     (_text: string, _options: { forward: boolean; findNext: boolean }) =>
       ++this.requestId,
@@ -37,12 +37,6 @@ class FakePage extends EventEmitter {
   stopFindInPage = vi.fn();
   focus = vi.fn();
   getURL = vi.fn(() => `${APP}/library`);
-  reload = vi.fn();
-  reloadIgnoringCache = vi.fn();
-  getZoomLevel = vi.fn(() => this.zoom);
-  setZoomLevel = vi.fn((level: number) => {
-    this.zoom = level;
-  });
 }
 
 function setup() {
@@ -71,6 +65,12 @@ function setup() {
   }
   const ipcMain = new EventEmitter();
   const theme = { dark: false };
+  const calls = {
+    onZoom: vi.fn(),
+    onReload: vi.fn(),
+    isOffline: vi.fn(() => false),
+    onSearchAll: vi.fn(),
+  };
   const bar = createFindBar({
     window: window as unknown as FindBarWindow<FindBarView>,
     WebContentsView: FakeView as unknown as new (
@@ -79,6 +79,7 @@ function setup() {
     ipcMain,
     preloadPath: '/build/find-bar-preload.cjs',
     isDark: () => theme.dark,
+    ...calls,
   });
   const contents = () => views[views.length - 1].webContents;
   // A message from the bar's page, as its preload sends it.
@@ -103,6 +104,7 @@ function setup() {
     say({ type: 'ready' });
   };
   return {
+    ...calls,
     page,
     window,
     views,
@@ -249,11 +251,49 @@ describe('searching', () => {
   });
 
   it('says when nothing matches', () => {
-    const { found, say, openReady, lastState } = setup();
+    const { page, found, say, openReady, lastState } = setup();
+    page.getURL.mockReturnValue(`${APP}/threads/1`);
     openReady();
     say({ type: 'query', text: 'xyzzy' });
     found(0, 0);
     expect(lastState()).toMatchObject({ counter: 'No matches', missing: true });
+  });
+
+  it('steps with the bar in view and the focus on the page', () => {
+    const { bar, page, contents, say, openReady } = setup();
+    openReady();
+    say({ type: 'query', text: 'tea' });
+    contents().focus.mockClear();
+    bar.next();
+    bar.previous();
+    expect(page.findInPage.mock.calls.slice(1)).toEqual([
+      ['tea', { forward: true, findNext: false }],
+      ['tea', { forward: false, findNext: false }],
+    ]);
+    expect(contents().focus).not.toHaveBeenCalled();
+  });
+
+  it('opens a closed bar with the last query and goes on from there', () => {
+    const { bar, page, found, say, openReady, lastState } = setup();
+    openReady();
+    say({ type: 'query', text: 'tea' });
+    bar.close();
+    page.findInPage.mockClear();
+    bar.next();
+    expect(bar.isOpen()).toBe(true);
+    expect(page.findInPage).toHaveBeenCalledWith('tea', {
+      forward: true,
+      findNext: true,
+    });
+    found(12, 3);
+    expect(lastState()).toMatchObject({ counter: '3 of 12' });
+  });
+
+  it('only opens the bar when nothing was looked for yet', () => {
+    const { bar, page } = setup();
+    bar.previous();
+    expect(bar.isOpen()).toBe(true);
+    expect(page.findInPage).not.toHaveBeenCalled();
   });
 
   it('ignores a late result of an earlier query', () => {
@@ -278,6 +318,86 @@ describe('searching', () => {
     expect(page.stopFindInPage).toHaveBeenLastCalledWith('clearSelection');
     expect(page.findInPage).not.toHaveBeenCalled();
     expect(lastState()).toMatchObject({ counter: '', missing: false });
+  });
+});
+
+describe('a word that is not in the list yet', () => {
+  const lookFor = (text: string, path = '/library') => {
+    const world = setup();
+    world.page.getURL.mockReturnValue(APP + path);
+    world.openReady();
+    world.say({ type: 'query', text });
+    return world;
+  };
+
+  it('says that it may be elsewhere, and offers to search all notes', () => {
+    const { found, lastState, views } = lookFor('oolong');
+    found(0, 0);
+    expect(lastState()).toEqual({
+      dark: false,
+      counter: 'Not on this page',
+      missing: true,
+      elsewhere: true,
+      canSearchAll: true,
+    });
+    const wide = findBarBounds(1280, true);
+    expect(wide.width).toBeGreaterThan(findBarBounds(1280).width);
+    expect(views[0].setBounds).toHaveBeenLastCalledWith(wide);
+  });
+
+  it('is a narrow bar again once something is found', () => {
+    const { found, say, lastState, views } = lookFor('oolong');
+    found(0, 0);
+    say({ type: 'query', text: 'oo' });
+    found(2);
+    expect(lastState()).toEqual({
+      dark: false,
+      counter: '1 of 2',
+      missing: false,
+    });
+    expect(views[0].setBounds).toHaveBeenLastCalledWith(findBarBounds(1280));
+  });
+
+  it('closes and searches all notes', () => {
+    const { bar, page, found, say, onSearchAll } = lookFor('oolong & tea');
+    found(0, 0);
+    say({ type: 'search' });
+    expect(bar.isOpen()).toBe(false);
+    expect(page.focus).toHaveBeenCalledTimes(1);
+    expect(onSearchAll.mock.calls).toEqual([['oolong & tea']]);
+  });
+
+  it('does so only when that was offered', () => {
+    const { found, say, onSearchAll } = lookFor('oolong');
+    say({ type: 'search' });
+    found(3);
+    say({ type: 'search' });
+    expect(onSearchAll).not.toHaveBeenCalled();
+  });
+
+  it('leaves the button out while offline', () => {
+    const world = lookFor('oolong');
+    world.isOffline.mockReturnValue(true);
+    world.found(0, 0);
+    expect(world.lastState()).toEqual({
+      dark: false,
+      counter: 'Not on this page',
+      missing: true,
+      elsewhere: true,
+    });
+  });
+
+  it.each([
+    ['/library', true],
+    ['/library/collections/tea', true],
+    ['/library/spaces/category-1', true],
+    ['/bookmarks', true],
+    ['/bookmarks/clean-up', false],
+    ['/library/t/11111111-1111-4111-8111-111111111111', false],
+    ['/threads/11111111-1111-4111-8111-111111111111', false],
+    ['/settings', false],
+  ])('knows the pages that load their cards bit by bit: %s', (path, isList) => {
+    expect(isListPage(`${APP}${path}?view=saved`)).toBe(isList);
   });
 });
 
@@ -452,33 +572,40 @@ describe('messages to the find bar', () => {
 
 describe('reload and zoom keys while the bar has the focus', () => {
   it('sends them to the page', () => {
-    const { page, contents, openReady } = setup();
+    const { onZoom, onReload, contents, openReady } = setup();
     openReady();
     const control = { control: true };
     expect(press(contents(), '=', control)).toBe(true);
-    expect(page.zoom).toBe(0.5);
     expect(press(contents(), '+', { control: true, shift: true })).toBe(true);
-    expect(page.zoom).toBe(1);
     expect(press(contents(), '-', control)).toBe(true);
-    expect(page.zoom).toBe(0.5);
     expect(press(contents(), '0', control)).toBe(true);
-    expect(page.zoom).toBe(0);
+    expect(onZoom.mock.calls).toEqual([['in'], ['in'], ['out'], ['reset']]);
     expect(press(contents(), 'r', control)).toBe(true);
-    expect(page.reload).toHaveBeenCalledTimes(1);
     expect(press(contents(), 'R', { control: true, shift: true })).toBe(true);
-    expect(page.reloadIgnoringCache).toHaveBeenCalledTimes(1);
+    // Caps Lock.
+    expect(press(contents(), 'R', control)).toBe(true);
+    expect(press(contents(), 'F5')).toBe(true);
+    expect(press(contents(), 'F5', control)).toBe(true);
+    expect(onReload.mock.calls).toEqual([
+      [false],
+      [true],
+      [false],
+      [false],
+      [true],
+    ]);
   });
 
   it('leaves every other key alone', () => {
-    const { page, contents, openReady } = setup();
+    const { onZoom, onReload, contents, openReady } = setup();
     openReady();
     expect(press(contents(), 'r')).toBe(false);
     expect(press(contents(), '0')).toBe(false);
     expect(press(contents(), 'f', { control: true })).toBe(false);
     expect(press(contents(), 'v', { control: true })).toBe(false);
     expect(press(contents(), '0', { control: true, alt: true })).toBe(false);
-    expect(page.reload).not.toHaveBeenCalled();
-    expect(page.setZoomLevel).not.toHaveBeenCalled();
+    expect(press(contents(), 'F3')).toBe(false);
+    expect(onReload).not.toHaveBeenCalled();
+    expect(onZoom).not.toHaveBeenCalled();
   });
 });
 
@@ -538,5 +665,9 @@ export function wireRealElectron(
     ipcMain: electron.ipcMain,
     preloadPath: '',
     isDark: () => electron.nativeTheme.shouldUseDarkColors,
+    onZoom: () => {},
+    onReload: () => {},
+    isOffline: () => false,
+    onSearchAll: () => {},
   });
 }

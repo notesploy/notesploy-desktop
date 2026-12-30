@@ -2,6 +2,63 @@
 
 ## Unreleased
 
+## 0.9.0-beta.1 (beta)
+
+The first beta. Quick capture, two versions of a note, and everything around
+closing, quitting and updating work the way you would expect. Builds are still
+unsigned, so Windows and macOS may show a warning the first time you open the app.
+
+### Quick capture
+
+- Opens at once as a small form with what you copied, online and offline. Enter
+  saves a link, Ctrl+Enter (Cmd+Enter on a Mac) saves text, Esc closes it.
+- Says that it is saved and closes by itself. **Open** shows the new note.
+- What you copied stays on your computer until you press Save, and long texts are
+  saved in full. Before, only the first part was saved when you were online.
+- Pressing the shortcut again never replaces what you typed, and closing with
+  unsaved text asks first. If something cannot be saved, it says why and keeps
+  your text.
+- Choose your own keys with **Other keys…** in the tray menu. Ctrl+N (Cmd+N on a
+  Mac) opens it inside Notesploy.
+
+### Notes and unsent changes
+
+- When a note was changed in two places, a window shows both versions in full with
+  the differences marked. Keep yours, the other one, or both. A version you don't
+  keep can still be copied for 30 days, under **Offline copy…**.
+- Notesploy saves your last words by itself when you quit, close, reload, update or
+  go to another page. It asks only when they could not be saved.
+- Notesploy says whether you are offline or it cannot be reached, when it tries
+  again, and when all waiting changes are saved. A click on that note lets you try
+  at once.
+- Notesploy asks before you sign out while changes have not been sent, and tells
+  you when a saved link or a note needs your attention.
+- Deleting the offline copy asks first, and is not offered while you are offline.
+
+### The app
+
+- Open a note in a window of its own: right-click a link, or hold Ctrl (Cmd on a
+  Mac) and click it.
+- When an update is ready you get one notification, and **Restart to update** at
+  the top of the tray menu. A version that you install yourself downloads the right
+  file with one click.
+- The tray menu has Settings, the version, Check for updates, the keyboard
+  shortcuts and Send feedback. Its **Library** item now opens the Library.
+- You decide whether Notesploy opens when you sign in to your computer, and whether
+  it keeps running when you close its window.
+- The zoom level is shown when you change it, and F3 finds the next match. When a
+  list does not have what you look for, **Search all notes** looks everywhere.
+- A slow start shows "Opening Notesploy…", and a page that hangs can be reloaded or
+  closed.
+- After you sign in or pay in the browser, the app goes on by itself.
+
+### Fixed
+
+- On Linux desktops without a tray, closing the window hid Notesploy for good.
+- The window could open outside the screen after a display was unplugged.
+- A page that kept crashing blamed your connection.
+- A sign-in link that was too old did nothing.
+
 ## 0.9.0-alpha.4 (alpha)
 
 Notesploy tells you about new versions, and the offline copy is ready sooner.

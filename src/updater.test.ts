@@ -3,6 +3,7 @@ import {
   startAutoUpdates,
   UPDATE_INTERVAL,
   UPDATE_REPO,
+  versionIn,
   type StartAutoUpdatesOptions,
   type UpdaterLogger,
 } from './updater';
@@ -23,6 +24,7 @@ function options(
     platform: 'win32',
     updateElectronApp: vi.fn(() => ({ stopUpdates: vi.fn() })),
     updateSourceType: PUBLIC_SERVICE,
+    onDownloaded: vi.fn(),
     log: logger(),
     ...overrides,
   } as StartAutoUpdatesOptions & {
@@ -52,10 +54,19 @@ describe('startAutoUpdates', () => {
         updateSource: { type: PUBLIC_SERVICE, repo: UPDATE_REPO },
         updateInterval: UPDATE_INTERVAL,
         notifyUser: true,
+        onNotifyUser: expect.any(Function),
         logger: opts.log,
       });
     },
   );
+
+  it('hands a downloaded version on instead of opening a box', () => {
+    const opts = options();
+    startAutoUpdates(opts);
+    const { onNotifyUser } = opts.updateElectronApp.mock.calls[0][0];
+    onNotifyUser({ releaseName: '1.0.1' });
+    expect(opts.onDownloaded).toHaveBeenCalledExactlyOnceWith('1.0.1');
+  });
 
   it('keeps Linux packages on manual updates', () => {
     const opts = options({ platform: 'linux' });
@@ -81,5 +92,19 @@ describe('startAutoUpdates', () => {
     expect(opts.log.error).toHaveBeenCalledWith(
       'Auto-updates could not start: bad options',
     );
+  });
+});
+
+describe('versionIn', () => {
+  it.each([
+    ['1.0.1', '1.0.1'],
+    ['v1.0.1', '1.0.1'],
+    ['Notesploy 1.2.0-beta.1', '1.2.0-beta.1'],
+    ['Notesploy 1.2.0.', '1.2.0'],
+    ['The spring release', undefined],
+    ['', undefined],
+    [undefined, undefined],
+  ])('reads %j as %j', (name, version) => {
+    expect(versionIn(name)).toBe(version);
   });
 });

@@ -20,6 +20,7 @@ window.addEventListener('DOMContentLoaded', () => {
   const counter = document.getElementById('counter') as HTMLElement;
   const next = document.getElementById('next') as HTMLButtonElement;
   const previous = document.getElementById('previous') as HTMLButtonElement;
+  const searchAll = document.getElementById('search-all') as HTMLButtonElement;
   const close = document.getElementById('close') as HTMLButtonElement;
 
   const updateButtons = () => {
@@ -38,7 +39,8 @@ window.addEventListener('DOMContentLoaded', () => {
     // Enter also confirms a word in an input method editor; that one is not for the bar.
     if (event.key !== 'Enter' || event.isComposing) return;
     event.preventDefault();
-    send({ type: event.shiftKey ? 'previous' : 'next' });
+    if (root.classList.contains('can-search-all')) send({ type: 'search' });
+    else send({ type: event.shiftKey ? 'previous' : 'next' });
   });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !event.isComposing) send({ type: 'close' });
@@ -46,6 +48,7 @@ window.addEventListener('DOMContentLoaded', () => {
 
   next.addEventListener('click', () => send({ type: 'next' }));
   previous.addEventListener('click', () => send({ type: 'previous' }));
+  searchAll.addEventListener('click', () => send({ type: 'search' }));
   close.addEventListener('click', () => send({ type: 'close' }));
   for (const button of [next, previous]) {
     // A click keeps the text field focused, so the user can go on typing.
@@ -57,6 +60,8 @@ window.addEventListener('DOMContentLoaded', () => {
     (_event: IpcRendererEvent, state: FindBarState) => {
       root.classList.toggle('dark', state.dark);
       root.classList.toggle('missing', state.missing);
+      root.classList.toggle('elsewhere', state.elsewhere === true);
+      root.classList.toggle('can-search-all', state.canSearchAll === true);
       counter.textContent = state.counter;
       updateButtons();
     },

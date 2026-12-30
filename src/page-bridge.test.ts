@@ -6,7 +6,8 @@ import {
   parseSavedNote,
   type PageBridge,
 } from './page-bridge';
-import { KEPT_HEADER, TRIED_HEADER } from './offline/responder';
+import { FROM_HEADER, KEPT_HEADER, TRIED_HEADER } from './offline/responder';
+import { encodeActionData } from './offline/router-data';
 
 const ORIGIN = 'https://app.notesploy.com';
 const NOTE = '/library/t/11111111-1111-4111-8111-111111111111.data';
@@ -16,20 +17,31 @@ const fromApp = (status = 200) =>
 const badGateway = () => new Response('<h1>Bad gateway</h1>', { status: 502 });
 const failedToFetch = () => Promise.reject(new TypeError('Failed to fetch'));
 
-function setup(options: { local?: boolean } = {}) {
+function setup(options: { local?: boolean; stored?: string } = {}) {
   const network = vi.fn<typeof fetch>();
   const isKeptHere = async () => options.local ?? true;
   const bridge = {
     requestFailed: vi.fn<PageBridge['requestFailed']>(isKeptHere),
+    storedNote: vi.fn<PageBridge['storedNote']>(async () => options.stored),
+    refresh: vi.fn(),
     saveRefused: vi.fn<PageBridge['saveRefused']>(isKeptHere),
     noteSaved: vi.fn<PageBridge['noteSaved']>(),
     keepOpenNotes: vi.fn<PageBridge['keepOpenNotes']>(async () => undefined),
     notify: vi.fn(),
+    signOut: vi.fn<PageBridge['signOut']>(async () => undefined),
   } satisfies PageBridge;
   const editor = { isOpen: false };
   class ServiceWorkerRegistration {
     showNotification(_title: string, _options?: object) {
       return Promise.reject(new Error('Electron shows none of these.'));
+    }
+  }
+  const native = vi.fn();
+  class Notification {
+    static permission = 'granted';
+    static requestPermission = async () => 'granted';
+    constructor(title: string, options?: object) {
+      native(title, options);
     }
   }
   const page = {
@@ -38,14 +50,26 @@ function setup(options: { local?: boolean } = {}) {
       vi.fn<(name: string, listener: (event: object) => void) => void>(),
     fetch: network as typeof fetch,
     ServiceWorkerRegistration,
+    Notification,
   };
+  class Element {
+    closest = () => ({ getAttribute: () => 'n' });
+  }
+  const inputs: ((event: object) => void)[] = [];
   vi.stubGlobal('window', page);
+  vi.stubGlobal('Element', Element);
   vi.stubGlobal('document', {
-    querySelector: () =>
-      editor.isOpen ? { closest: () => ({ getAttribute: () => 'n' }) } : null,
+    querySelector: () => (editor.isOpen ? new Element() : null),
+    addEventListener: (
+      _name: 'beforeinput',
+      listener: (event: object) => void,
+    ) => inputs.push(listener),
   });
   installPageBridge(bridge);
-  return { page, network, bridge, editor };
+  const typeInNote = () => {
+    for (const listener of inputs) listener({ target: new Element() });
+  };
+  return { page, network, bridge, editor, native, typeInNote };
 }
 
 const headersOf = ([input, init]: Parameters<typeof fetch>) =>
@@ -233,6 +257,109 @@ describe('installPageBridge', () => {
     });
   });
 
+  describe('while a note that is on this computer is slow to come', () => {
+    const STORED = '["stored"]';
+    /** The first request, which hangs until the test decides. */
+    function slow(options: Parameters<typeof setup>[0]) {
+      const app = setup(options);
+      const first = {
+        arrive: (_response: Response) => {},
+        fail: (_error: Error) => {},
+      };
+      app.network.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            first.arrive = resolve;
+            first.fail = reject;
+          }),
+      );
+      return { ...app, first };
+    }
+    const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+    it('shows that one after three seconds, and reads it again later', async () => {
+      const { page, bridge, first } = slow({ local: false, stored: STORED });
+      const answer = page.fetch(`${NOTE}?_routes=x`);
+      await pass(2_999);
+      expect(bridge.storedNote).not.toHaveBeenCalled();
+      await pass(1);
+      const response = await answer;
+      expect(await response.text()).toBe(STORED);
+      // Without the mark, the router would take it for a broken connection.
+      expect(response.headers.has('x-remix-response')).toBe(true);
+      expect(bridge.storedNote).toHaveBeenCalledWith(`${NOTE}?_routes=x`);
+      expect(bridge.refresh).not.toHaveBeenCalled();
+      first.arrive(fromApp());
+      await pass(0);
+      expect(bridge.refresh).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not wait until it is certain that the network is dead', async () => {
+      const { page, network, bridge, first } = slow({ stored: STORED });
+      let isLost = (_lost: boolean) => {};
+      bridge.requestFailed.mockReturnValueOnce(
+        new Promise((resolve) => (isLost = resolve)),
+      );
+      const answer = page.fetch(NOTE);
+      await pass(3_000);
+      expect(await (await answer).text()).toBe(STORED);
+      // The shell is offline now, and reads the page again when that is over.
+      isLost(true);
+      first.fail(new TypeError('Failed to fetch'));
+      await pass(60_000);
+      expect(bridge.requestFailed).toHaveBeenCalledTimes(1);
+      expect(bridge.refresh).not.toHaveBeenCalled();
+      expect(network).toHaveBeenCalledTimes(1);
+    });
+
+    it('still reports a request that fails in the end', async () => {
+      const { page, bridge, first } = slow({ local: false, stored: STORED });
+      const answer = page.fetch(NOTE);
+      await pass(3_000);
+      await answer;
+      first.fail(new TypeError('Failed to fetch'));
+      await pass(0);
+      expect(bridge.requestFailed.mock.calls).toEqual([[true], [false]]);
+      expect(bridge.refresh).not.toHaveBeenCalled();
+    });
+
+    it('takes the answer of the server when that comes first', async () => {
+      const { page, bridge, first } = slow({ local: false, stored: STORED });
+      const answer = page.fetch(NOTE);
+      await pass(2_500);
+      first.arrive(fromApp());
+      expect(await (await answer).text()).toBe('[]');
+      await pass(60_000);
+      expect(bridge.refresh).not.toHaveBeenCalled();
+    });
+
+    it('goes on waiting when it is not on this computer', async () => {
+      const { page, bridge, first } = slow({ local: false });
+      const answer = page.fetch(NOTE);
+      await pass(60_000);
+      expect(bridge.storedNote).toHaveBeenCalledTimes(1);
+      first.arrive(fromApp());
+      expect(await (await answer).text()).toBe('[]');
+    });
+
+    it('never puts an older version over a note that is shown', async () => {
+      const { page, bridge, first } = slow({ local: false, stored: STORED });
+      page.location.href = ORIGIN + NOTE.replace('.data', '');
+      const answer = page.fetch(NOTE);
+      await pass(60_000);
+      expect(bridge.storedNote).not.toHaveBeenCalled();
+      first.arrive(fromApp());
+      expect(await (await answer).text()).toBe('[]');
+    });
+
+    it('asks only for notes', async () => {
+      const { page, bridge } = slow({ local: false, stored: STORED });
+      void page.fetch('/library.data');
+      await pass(60_000);
+      expect(bridge.storedNote).not.toHaveBeenCalled();
+    });
+  });
+
   describe('when a note is saved', () => {
     const edit = (text: string) => ({
       method: 'POST',
@@ -377,6 +504,43 @@ describe('installPageBridge', () => {
       });
     });
 
+    it('says which version each edit began with', async () => {
+      const { page, network } = reading('Tea', 4);
+      const from = () => headersOf(network.mock.lastCall!).get(FROM_HEADER);
+      const sha256 = (text: string) =>
+        createHash('sha256').update(text).digest('hex');
+      network.mockImplementation(async () => kept());
+      await page.fetch(NOTE, edit('Green tea', '4'));
+      expect(from()).toBe(sha256('Tea'));
+      await page.fetch(NOTE, edit('Green tea, hot', '4'));
+      expect(from()).toBe(sha256('Green tea'));
+      // The page reads the note again. Another window has changed it on this computer meanwhile.
+      const { state } = (
+        page as unknown as {
+          __reactRouterDataRouter: { state: { loaderData: object } };
+        }
+      ).__reactRouterDataRouter;
+      const notes = [{ id: 'n', text: 'Black tea', revision: 4 }];
+      state.loaderData = { 'routes/library.thread': { thread: { notes } } };
+      await page.fetch(NOTE, edit('Black tea, cold', '4'));
+      expect(from()).toBe(sha256('Black tea'));
+    });
+
+    it('still says so when the last words are saved after the note was left', async () => {
+      const { page, network, typeInNote } = reading('Tea', 4);
+      network.mockImplementation(async () => kept());
+      typeInNote();
+      const { state } = (
+        page as unknown as {
+          __reactRouterDataRouter: { state: { loaderData: object } };
+        }
+      ).__reactRouterDataRouter;
+      state.loaderData = { root: null };
+      await page.fetch(NOTE, edit('Green tea', '4'));
+      const from = headersOf(network.mock.lastCall!).get(FROM_HEADER);
+      expect(from).toBe(createHash('sha256').update('Tea').digest('hex'));
+    });
+
     it('counts the one that has just been closed, once', async () => {
       const { page, network, bridge } = reading('Tea', 4);
       network.mockImplementationOnce(async () => kept());
@@ -479,11 +643,78 @@ describe('installPageBridge', () => {
     });
   });
 
+  describe('signing out', () => {
+    const signOut = () => ({
+      method: 'POST',
+      body: new URLSearchParams({ intent: 'signout' }),
+    });
+
+    it('goes on when nothing speaks against it', async () => {
+      const { page, network, bridge } = setup();
+      network.mockResolvedValue(fromApp(202));
+      expect((await page.fetch('/library.data', signOut())).status).toBe(202);
+      expect(bridge.signOut).toHaveBeenCalledOnce();
+      // A shell that cannot answer keeps nobody signed in.
+      bridge.signOut.mockRejectedValueOnce(new Error('gone'));
+      expect((await page.fetch('/library.data', signOut())).status).toBe(202);
+      expect(network).toHaveBeenCalledTimes(2);
+    });
+
+    it('never reaches the server when the user stays', async () => {
+      const { page, network, bridge } = setup();
+      bridge.signOut.mockResolvedValueOnce(encodeActionData({ ok: true }));
+      const answer = await page.fetch(
+        new Request(`${ORIGIN}/library.data`, signOut()),
+      );
+      expect(answer.status).toBe(200);
+      expect(answer.headers.get('x-remix-response')).toBe('yes');
+      expect(await answer.text()).toBe(encodeActionData({ ok: true }));
+      expect(network).not.toHaveBeenCalled();
+    });
+
+    it('is the only thing that is asked about', async () => {
+      const { page, network, bridge } = setup();
+      network.mockImplementation(async () => fromApp());
+      await page.fetch(NOTE, { method: 'POST', body: save() });
+      await page.fetch(NOTE);
+      expect(bridge.signOut).not.toHaveBeenCalled();
+    });
+  });
+
   it('passes notifications of the web app on', async () => {
     const { page, bridge } = setup();
     const registration = new page.ServiceWorkerRegistration();
     await registration.showNotification('Notesploy', { body: 'Ready.' });
     expect(bridge.notify).toHaveBeenCalledWith('Notesploy', 'Ready.');
+    await registration.showNotification('Notesploy', {
+      body: 'Ready.',
+      data: { path: '/threads/1' },
+    });
+    expect(bridge.notify).toHaveBeenLastCalledWith(
+      'Notesploy',
+      'Ready.',
+      '/threads/1',
+    );
+  });
+
+  it('takes over notifications that say where they lead, and no others', () => {
+    const { page, bridge, native } = setup();
+    const options = { body: 'Ready.', data: { path: '/threads/1' } };
+    const shown = new page.Notification('Tea', options);
+    expect(shown).toBeInstanceOf(EventTarget);
+    expect(bridge.notify.mock.calls).toEqual([['Tea', 'Ready.', '/threads/1']]);
+    expect(native).not.toHaveBeenCalled();
+    new page.Notification('Tea', { body: 'Ready.' });
+    expect(native).toHaveBeenCalledWith('Tea', { body: 'Ready.' });
+    expect(bridge.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not get around a permission that was not given', () => {
+    const { page, bridge } = setup();
+    expect(page.Notification.permission).toBe('granted');
+    page.Notification.permission = 'denied';
+    new page.Notification('Tea', { data: { path: '/threads/1' } });
+    expect(bridge.notify).not.toHaveBeenCalled();
   });
 });
 
@@ -513,6 +744,29 @@ describe('parseNotification', () => {
     const parsed = parseNotification({ title: long, body: long });
     expect(parsed?.title).toHaveLength(100);
     expect(parsed?.body).toHaveLength(300);
+  });
+
+  it('passes on a path inside Notesploy, and nothing else as one', () => {
+    const parsed = (path: unknown) =>
+      parseNotification({ title: 'Tea', body: '', path });
+    expect(parsed('/threads/1?x=1#y')).toEqual({
+      title: 'Tea',
+      body: '',
+      path: '/threads/1?x=1#y',
+    });
+    for (const path of [
+      undefined,
+      1,
+      '',
+      'threads/1',
+      '//evil.example/x',
+      '/\\evil.example/x',
+      'https://evil.example',
+      'javascript:alert(1)',
+      `/${'x'.repeat(600)}`,
+    ]) {
+      expect(parsed(path)).toEqual({ title: 'Tea', body: '' });
+    }
   });
 
   it.each([null, 'text', {}, { title: 1, body: '' }, { title: ' ', body: '' }])(

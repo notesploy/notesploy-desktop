@@ -7,7 +7,9 @@ import {
   createResponder,
   createThreadLookup,
   EDIT_KEPT_MESSAGE,
+  FROM_HEADER,
   KEPT_HEADER,
+  messageFor,
   OFFLINE_MESSAGE,
   TRIED_HEADER,
   UNCERTAIN_MESSAGE,
@@ -101,6 +103,7 @@ async function setup(mode: ResponderMode = 'offline') {
     mode,
     account: ANNA as string | undefined,
     mayStillBeOnline: false,
+    isNetworkUp: false,
     unreachable: new Promise<void>(() => {}),
   };
   const network = vi.fn(
@@ -120,6 +123,7 @@ async function setup(mode: ResponderMode = 'offline') {
     author: () => state.account,
     network,
     mayStillBeOnline: () => state.mayStillBeOnline,
+    isNetworkUp: () => state.isNetworkUp,
     unreachable: () => state.unreachable,
     openAfterLibrary,
     libraryServed: () => {},
@@ -158,14 +162,22 @@ async function setup(mode: ResponderMode = 'offline') {
         body: new URLSearchParams(fields),
       }),
     );
-  const saveNote = (text: string, fields: Record<string, string> = {}) =>
-    submit(`/library/t/${THREAD}.data`, {
-      intent: 'note',
-      noteId: NOTE,
-      expectedRevision: '3',
-      text,
-      ...fields,
-    });
+  const saveNote = (
+    text: string,
+    fields: Record<string, string> = {},
+    headers: Record<string, string> = {},
+  ) =>
+    submit(
+      `/library/t/${THREAD}.data`,
+      {
+        intent: 'note',
+        noteId: NOTE,
+        expectedRevision: '3',
+        text,
+        ...fields,
+      },
+      headers,
+    );
   /** Every note as the page reads it. */
   const notes = async (
     path = `/library/t/${THREAD}.data`,
@@ -216,6 +228,76 @@ const storeNote = (app: Setup, text = 'Green tea') =>
   );
 
 const isNetworkError = (response: Response) => response.type === 'error';
+
+describe('the words for a missing connection', () => {
+  it('do not blame the network when there is one', async () => {
+    const app = await setup();
+    const messageOf = async (response: Response) =>
+      decode(await response.text()).data.error as string;
+    const pin = () => app.submit('/library.data', { intent: 'pin' });
+    expect(await messageOf(await pin())).toBe(OFFLINE_MESSAGE);
+    app.state.isNetworkUp = true;
+    expect(await messageOf(await pin())).toMatch(/^Can’t reach Notesploy/);
+    expect(await messageOf(await app.saveNote('Oolong'))).toMatch(
+      /^Can’t reach Notesploy.*Your change is kept/,
+    );
+    const { error } = await (await app.get('/api/usage')).json();
+    expect(error).toMatchObject({
+      code: 'OFFLINE',
+      message: messageFor(OFFLINE_MESSAGE, true),
+    });
+  });
+
+  it('exist for each of them', () => {
+    for (const message of [
+      OFFLINE_MESSAGE,
+      EDIT_KEPT_MESSAGE,
+      CAPTURE_KEPT_MESSAGE,
+    ]) {
+      expect(messageFor(message, false)).toBe(message);
+      expect(messageFor(message)).toBe(message);
+      expect(messageFor(message, true)).toMatch(
+        /^Can’t reach Notesploy|when Notesploy can be reached/,
+      );
+      expect(messageFor(message, true)).not.toContain('online');
+    }
+    // This one says only what is known.
+    expect(messageFor(UNCERTAIN_MESSAGE, true)).toBe(UNCERTAIN_MESSAGE);
+  });
+});
+
+describe('a note for a page that has waited long enough', () => {
+  const NOTE_ADDRESS = `${APP}/library/t/${THREAD}.data`;
+
+  it('is the stored one with the user’s own edits, also while online', async () => {
+    const app = await setup();
+    await storeNote(app);
+    await app.saveNote('Oolong');
+    app.state.mode = 'sending';
+    const page = await app.respond.storedNote(
+      new URL(`${NOTE_ADDRESS}?_routes=routes%2Flibrary.thread`),
+    );
+    const { thread } = decode(page!)['routes/library.thread'].data;
+    expect(thread.notes[0].text).toBe('Oolong');
+    expect(app.network).not.toHaveBeenCalled();
+  });
+
+  it('is nothing for other addresses, unknown notes and other people', async () => {
+    const app = await setup();
+    const read = (address: string) =>
+      app.respond.storedNote(new URL(address, APP));
+    expect(await read(NOTE_ADDRESS)).toBeUndefined();
+    await storeNote(app);
+    await app.store(pageKey('/library'), encodeRouteData('routes/library', {}));
+    expect(await read('/library.data')).toBeUndefined();
+    expect(await read(`/library/t/${THREAD}`)).toBeUndefined();
+    expect(
+      await read(`${NOTE_ADDRESS}?_routes=routes%2Flibrary`),
+    ).toBeUndefined();
+    app.state.account = undefined;
+    expect(await read(NOTE_ADDRESS)).toBeUndefined();
+  });
+});
 
 describe('reading offline', () => {
   it('opens the Library from the copy, with the page’s own security headers', async () => {
@@ -711,6 +793,18 @@ describe('note edits', () => {
     },
   );
 
+  it('keeps both texts when a second window changes the note it had open before', async () => {
+    const app = await setup('offline');
+    await storeNote(app);
+    const from = { [FROM_HEADER]: 'hash of Green tea' };
+    await app.saveNote('Oolong', {}, from);
+    await app.saveNote('Rooibos', {}, from);
+    expect(app.outbox.items(ANNA)).toMatchObject([
+      { state: 'waiting', text: 'Oolong' },
+      { state: 'conflict', text: 'Rooibos', otherText: 'Oolong' },
+    ]);
+  });
+
   it('show the newest text of each note', async () => {
     const app = await setup();
     await storeNote(app);
@@ -919,6 +1013,8 @@ describe('captures made offline', () => {
       // An error answer keeps the form open. "Saved" would send the page to a note that is not there.
       expect(response.status).toBe(503);
       expect(decode(await response.text()).data).toMatchObject({
+        kept: true,
+        message: CAPTURE_KEPT_MESSAGE,
         error: CAPTURE_KEPT_MESSAGE,
         captureKey: 'key-1',
       });

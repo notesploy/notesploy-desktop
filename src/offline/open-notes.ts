@@ -23,7 +23,9 @@ export function keepOpenNotes(
   let kept: string | undefined;
   for (const note of notes) {
     const read = findNote(kept ?? page, note.noteId);
-    if (!read || read.revision <= note.revision) continue;
+    // The same revision can come with another text: one that another window has saved on this
+    // computer, and that the server does not have yet.
+    if (!read || read.revision < note.revision) continue;
     // The user's own words, saved after all or by the outbox.
     if (read.text === note.text || note.own.includes(hash(read.text))) continue;
     kept = replaceNote(kept ?? page, note.noteId, note) ?? kept;

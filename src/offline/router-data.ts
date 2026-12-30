@@ -118,6 +118,20 @@ export function findNote(
     : undefined;
 }
 
+/** The title of the note whose page this is. */
+export function findTitle(body: string): string | undefined {
+  const { flat } = parse(body) ?? { flat: [] };
+  const child = (entry: unknown, name: string): unknown =>
+    isFields(entry) ? flat[field(flat, entry, name)?.index ?? -1] : undefined;
+  if (!isFields(flat[0])) return undefined;
+  for (const index of Object.values(flat[0])) {
+    const thread = child(child(flat[index], 'data'), 'thread');
+    const title = child(thread, 'title');
+    if (typeof title === 'string' && title.trim() !== '') return title;
+  }
+  return undefined;
+}
+
 /** Whether the page data holds an editable note with this id. */
 export function hasNote(body: string, noteId: string): boolean {
   const parsed = parse(body);

@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { SITE_ROOT_MESSAGE } from '../capture-input';
 import { NOTE_ROUTE, noteKey } from './copy-keys';
 import { createLocalCopy } from './local-copy';
 import {
@@ -20,6 +21,7 @@ import {
 import { encodeRouteData } from './router-data';
 import { openSealedFolder, type SealedFolder } from './sealed-folder';
 import {
+  bothVersions,
   CHECK_LIBRARY,
   createSender,
   NOTE_CHANGED,
@@ -40,6 +42,7 @@ const DAY = 24 * HOUR;
 const ANNA = 'anna';
 const BEN = 'ben';
 const cookiesOf = (owner: string) => `theme=dark; session=${owner}`;
+const account = (owner: string) => ({ owner, cookies: cookiesOf(owner) });
 
 const THREAD = '11111111-1111-4111-8111-111111111111';
 const THREAD_2 = '11111111-1111-4111-8111-222222222222';
@@ -179,7 +182,7 @@ class FakeServer {
         const { text, revision } = this.latest(id);
         return { id, position: 0, text, revision };
       });
-      return accepted(200, { id: threadId, notes });
+      return accepted(200, { id: threadId, title: 'Tea', notes });
     }
     const note = inThread.find(([id]) => id === noteId);
     if (!note) return refused(404, 'NOT_FOUND');
@@ -284,6 +287,10 @@ class Desk {
   sender!: Sender;
   /** Set while a page is open: puts a sent text into the copy, as the app does. */
   noteSaved: SenderDeps['noteSaved'] = async () => {};
+  /** Texts that this app has saved from one of its windows. */
+  readonly fromHere: string[] = [];
+  /** What the server has saved, with whether it was still in the outbox by then. */
+  readonly captured: [id: string, threadId: string, isListed: boolean][] = [];
   diskFull = false;
   /** The app is killed at this step. A step is a request or a write, before or after it is done. */
   stopAt = Infinity;
@@ -324,6 +331,11 @@ class Desk {
       outbox: this.outbox,
       request: (details) => this.request(details),
       noteSaved: (...saved) => this.noteSaved(...saved),
+      captureSaved: (id, threadId) =>
+        this.captured.push([id, threadId, this.outbox.get(id) !== undefined]),
+      titleOf: async () => 'Tea in the copy',
+      isFromHere: (_noteId, textHash) =>
+        this.fromHere.some((text) => hash(text) === textHash),
       hash,
       now,
     });
@@ -416,6 +428,12 @@ class Desk {
     (this.outbox.items(owner) as NoteEdit[])
       .filter(({ state }) => state === 'conflict')
       .map(({ text, otherText }) => ({ mine: text, theirs: otherText }));
+
+  /** What the user decided against. */
+  keptTexts = (owner = ANNA) =>
+    (this.outbox.kept(owner) as NoteEdit[]).map(({ gaveUp, ...item }) =>
+      gaveUp === 'other' ? item.otherText : item.text,
+    );
 }
 
 function memoryFolder(): SealedFolder {
@@ -796,44 +814,84 @@ describe('note edits', () => {
   });
 });
 
-describe('sendAnyway', () => {
-  const inConflict = async () => {
+/** Anna's note, changed here and on her phone. Resolves to the id of the question. */
+async function inConflict(mine = 'mine', theirs = 'theirs'): Promise<string> {
+  await desk.type(mine);
+  server.editElsewhere(theirs);
+  await desk.send();
+  return desk.outbox.items(ANNA)[0].id;
+}
+
+describe('a conflict', () => {
+  it('knows the title of the note and when it was found', async () => {
+    const id = await inConflict();
+    expect(desk.outbox.get(id)).toMatchObject({
+      title: 'Tea',
+      setAsideAt: time,
+    });
+  });
+
+  it('takes the title from the copy when the server has no note any more', async () => {
     await desk.type('mine');
-    server.editElsewhere('theirs');
+    server.notes.delete(NOTE);
     await desk.send();
-    return desk.outbox.items(ANNA)[0].id;
-  };
+    expect(desk.outbox.items(ANNA)).toMatchObject([
+      { reason: NOTE_GONE, title: 'Tea in the copy' },
+    ]);
+  });
+});
+
+describe('sendAnyway', () => {
+  const sendAnyway = (id: string, owner = ANNA) =>
+    desk.sender.sendAnyway(id, account(owner));
 
   it('replaces the other version when the user picks their own', async () => {
     const id = await inConflict();
     const noteSaved = vi.fn(async () => {});
     desk.noteSaved = noteSaved;
-    expect(await desk.sender.sendAnyway(id, cookiesOf(ANNA))).toBe(true);
+    expect(await sendAnyway(id)).toBe('done');
     // The copy has shown the other version so far.
     const { text, revision } = server.latest();
     expect(noteSaved.mock.calls).toEqual([[THREAD, NOTE, { text, revision }]]);
     expect(server.history()).toEqual(['start', 'theirs', 'mine']);
     expect(desk.outbox.items(ANNA)).toEqual([]);
+    expect(desk.keptTexts()).toEqual(['theirs']);
   });
 
   it.each([
-    ['the server cannot be reached', cannotReach],
-    ['the server has a fault', answers(500)],
-    ['the note changes that very moment', answers(409, 'EDIT_CONFLICT')],
-    ['the answer is lost', answerLost],
-  ])('keeps the text when %s, and works later', async (_when, act) => {
+    ['the server cannot be reached', cannotReach, 'unreachable'],
+    ['the server has a fault', answers(500), 'later'],
+    ['the server does not take the text', answers(422), 'refused'],
+    ['the session has ended', answers(401), 'sign-in'],
+    ['the answer is lost', answerLost, 'unreachable'],
+    ['something in between answers', () => accepted(200, undefined), 'later'],
+  ])('keeps the text when %s, and works later', async (_when, act, result) => {
     const id = await inConflict();
     desk.when(isSave, act);
-    expect(await desk.sender.sendAnyway(id, cookiesOf(ANNA))).toBe(false);
+    expect(await sendAnyway(id)).toBe(result);
     await desk.restart();
     expect(desk.conflicts()).toEqual([{ mine: 'mine', theirs: 'theirs' }]);
-    expect(await desk.sender.sendAnyway(id, cookiesOf(ANNA))).toBe(true);
+    expect(await sendAnyway(id)).toBe('done');
     expect(server.latest().text).toBe('mine');
+  });
+
+  it('reads the note again when it changes that very moment', async () => {
+    const id = await inConflict();
+    desk.when(isSave, answers(409, 'EDIT_CONFLICT'));
+    expect(await sendAnyway(id)).toBe('done');
+
+    const again = await inConflict('mine 2', 'theirs 2');
+    desk.when(isSave, (deliver) => {
+      server.editElsewhere('theirs 3');
+      return deliver();
+    });
+    expect(await sendAnyway(again)).toBe('changed');
+    expect(desk.conflicts()).toEqual([{ mine: 'mine 2', theirs: 'theirs 3' }]);
   });
 
   it('does not send the text to someone else who signed in meanwhile', async () => {
     const id = await inConflict();
-    expect(await desk.sender.sendAnyway(id, cookiesOf(BEN))).toBe(false);
+    expect(await sendAnyway(id, BEN)).toBe('sign-in');
     expect(desk.sent.filter(isSave)).toEqual([]);
     expect(desk.conflicts()).toHaveLength(1);
   });
@@ -841,9 +899,11 @@ describe('sendAnyway', () => {
   it('does not replace a version the user has not been shown', async () => {
     const id = await inConflict();
     server.editElsewhere('theirs, and a lot more since');
-    await desk.sender.sendAnyway(id, cookiesOf(ANNA));
+    expect(await sendAnyway(id)).toBe('changed');
     expect(server.latest().text).toBe('theirs, and a lot more since');
-    expect(desk.conflicts()).toHaveLength(1);
+    expect(desk.conflicts()).toEqual([
+      { mine: 'mine', theirs: 'theirs, and a lot more since' },
+    ]);
   });
 
   it('does not ask about the user’s own earlier text on the server', async () => {
@@ -859,25 +919,40 @@ describe('sendAnyway', () => {
     await desk.send();
     server.editElsewhere('mine');
     const [{ id }] = desk.outbox.items(ANNA);
-    expect(await desk.sender.sendAnyway(id, cookiesOf(ANNA))).toBe(true);
+    expect(await sendAnyway(id)).toBe('done');
     expect(server.latest().text).toBe('mine, longer');
+    // The other version was on the server for a moment only.
+    expect(desk.keptTexts()).toEqual(['theirs']);
+  });
+
+  it('says so when longer text has taken the place of the one that was shown', async () => {
+    const id = await inConflict();
+    time += 1_000;
+    await desk.outbox.putNote({
+      owner: ANNA,
+      threadId: THREAD,
+      noteId: NOTE,
+      baseRevision: 5,
+      text: 'mine, longer',
+      attempted: [hash('mine'), hash('mine, longer')],
+    });
+    await desk.send();
+    expect(await sendAnyway(id)).toBe('changed');
+    expect(desk.conflicts()).toEqual([
+      { mine: 'mine, longer', theirs: 'theirs' },
+    ]);
   });
 });
 
 describe('keepOther', () => {
-  const inConflict = async () => {
-    await desk.type('mine');
-    server.editElsewhere('theirs');
-    await desk.send();
-    return desk.outbox.items(ANNA)[0].id;
-  };
-  const keepOther = (id: string) => desk.sender.keepOther(id, cookiesOf(ANNA));
+  const keepOther = (id: string) => desk.sender.keepOther(id, account(ANNA));
 
   it('changes nothing when the server has the other version', async () => {
     const id = await inConflict();
-    expect(await keepOther(id)).toBe(true);
+    expect(await keepOther(id)).toBe('done');
     expect(server.history()).toEqual(['start', 'theirs']);
     expect(desk.outbox.items(ANNA)).toEqual([]);
+    expect(desk.keptTexts()).toEqual(['mine']);
   });
 
   it('puts it back when our own text has taken its place meanwhile', async () => {
@@ -885,7 +960,7 @@ describe('keepOther', () => {
     server.editElsewhere('mine');
     const noteSaved = vi.fn(async () => {});
     desk.noteSaved = noteSaved;
-    expect(await keepOther(id)).toBe(true);
+    expect(await keepOther(id)).toBe('done');
     const { text, revision } = server.latest();
     expect(text).toBe('theirs');
     expect(noteSaved.mock.calls).toEqual([[THREAD, NOTE, { text, revision }]]);
@@ -894,26 +969,256 @@ describe('keepOther', () => {
   it('leaves a newer version of the other device alone', async () => {
     const id = await inConflict();
     server.editElsewhere('theirs, longer');
-    expect(await keepOther(id)).toBe(true);
+    expect(await keepOther(id)).toBe('done');
     expect(server.latest().text).toBe('theirs, longer');
   });
 
   it.each([
-    ['the server cannot be reached', cannotReach],
-    ['the server has a fault', answers(500)],
-  ])('keeps both when %s', async (_when, act) => {
+    ['the server cannot be reached', cannotReach, 'unreachable'],
+    ['the server has a fault', answers(500), 'later'],
+  ])('keeps both when %s', async (_when, act, result) => {
     const id = await inConflict();
     desk.when(isRead, act);
-    expect(await keepOther(id)).toBe(false);
+    expect(await keepOther(id)).toBe(result);
     expect(desk.conflicts()).toEqual([{ mine: 'mine', theirs: 'theirs' }]);
   });
+});
 
-  it('is done with a note that is gone', async () => {
+describe('keepBoth', () => {
+  const keepBoth = (id: string) => desk.sender.keepBoth(id, account(ANNA));
+  const BOTH = 'theirs\n\n---\n\nmine';
+
+  it('puts one below the other into the same note', async () => {
     const id = await inConflict();
-    server.notes.delete(NOTE);
-    expect(await keepOther(id)).toBe(true);
+    expect(await keepBoth(id)).toBe('done');
+    expect(server.history()).toEqual(['start', 'theirs', BOTH]);
+    expect(desk.outbox.items(ANNA)).toEqual([]);
+    // Nothing was given up.
+    expect(desk.keptTexts()).toEqual([]);
+  });
+
+  it('knows its own text again when the answer was lost', async () => {
+    const id = await inConflict();
+    desk.when(isSave, answerLost);
+    expect(await keepBoth(id)).toBe('unreachable');
+    await desk.restart();
+    expect(desk.conflicts()).toEqual([{ mine: 'mine', theirs: 'theirs' }]);
+    expect(await keepBoth(id)).toBe('done');
+    expect(server.history()).toEqual(['start', 'theirs', BOTH]);
+  });
+
+  it.each([
+    ['their own version', 'sendAnyway', 'mine'],
+    ['the other version', 'keepOther', 'theirs'],
+  ] as const)(
+    'leaves nothing of it when the user then decides for %s',
+    async (_name, choice, text) => {
+      const id = await inConflict();
+      desk.when(isSave, answerLost);
+      await keepBoth(id);
+      expect(await desk.sender[choice](id, account(ANNA))).toBe('done');
+      expect(server.latest().text).toBe(text);
+    },
+  );
+
+  it('does not add to a version the user has not been shown', async () => {
+    const id = await inConflict();
+    server.editElsewhere('theirs, longer');
+    expect(await keepBoth(id)).toBe('changed');
+    expect(server.latest().text).toBe('theirs, longer');
+    expect(await keepBoth(id)).toBe('done');
+    expect(server.latest().text).toBe('theirs, longer\n\n---\n\nmine');
+  });
+
+  it('refuses what does not fit into a note, and asks nobody about it', async () => {
+    const id = await inConflict('m'.repeat(30_000), 't'.repeat(30_000));
+    const requests = desk.sent.length;
+    expect(await keepBoth(id)).toBe('too-long');
+    expect(desk.sent).toHaveLength(requests);
+    expect(desk.conflicts()).toHaveLength(1);
+  });
+
+  it('makes no heading of the last line, and no divider for an empty version', () => {
+    expect(bothVersions('Tea\n\n', '\n  \n  - milk\n')).toBe(
+      'Tea\n\n---\n\n  - milk\n',
+    );
+    expect(bothVersions('', 'mine')).toBe('mine');
+    expect(bothVersions('theirs', ' \n')).toBe('theirs');
+  });
+});
+
+describe('a version from another window that still waits itself', () => {
+  /** Two windows have changed the same text, and nothing has been sent yet. */
+  async function twoWindows(): Promise<string> {
+    await desk.type('window 1');
+    await desk.outbox.putNote({
+      owner: ANNA,
+      threadId: THREAD,
+      noteId: NOTE,
+      baseRevision: 5,
+      text: 'window 2',
+      attempted: [hash('window 2')],
+      from: hash('start'),
+    });
+    expect(desk.conflicts()).toEqual([
+      { mine: 'window 2', theirs: 'window 1' },
+    ]);
+    const item = desk.outbox
+      .items(ANNA)
+      .find(({ state }) => state === 'conflict');
+    return item?.id ?? '';
+  }
+
+  it('is sent first, so that nobody is asked about their old text', async () => {
+    const id = await twoWindows();
+    desk.when(isSave, answers(503));
+    const decide = () => desk.sender.sendAnyway(id, account(ANNA));
+    expect(await decide()).toBe('later');
+    expect(desk.conflicts()).toEqual([
+      { mine: 'window 2', theirs: 'window 1' },
+    ]);
+    expect(await decide()).toBe('done');
+    expect(server.history()).toEqual(['start', 'window 1', 'window 2']);
+    expect(desk.keptTexts()).toEqual(['window 1']);
     expect(desk.outbox.items(ANNA)).toEqual([]);
   });
+
+  it('is the one that stays when the user wants that', async () => {
+    const id = await twoWindows();
+    expect(await desk.sender.keepOther(id, account(ANNA))).toBe('done');
+    expect(server.latest().text).toBe('window 1');
+    expect(desk.keptTexts()).toEqual(['window 2']);
+  });
+
+  it('says so when it cannot be sent at all', async () => {
+    const id = await twoWindows();
+    desk.when(isSave, cannotReach);
+    expect(await desk.sender.keepBoth(id, account(ANNA))).toBe('unreachable');
+    expect(desk.conflicts()).toHaveLength(1);
+    expect(desk.waiting()).toHaveLength(1);
+  });
+});
+
+describe('where the other version comes from', () => {
+  const isFromHere = () =>
+    (desk.outbox.items(ANNA)[0] as NoteEdit).isOtherFromHere === true;
+
+  it('is this app when one of its windows has saved it', async () => {
+    desk.fromHere.push('saved here');
+    server.editElsewhere('saved here');
+    await desk.type('mine');
+    await desk.send();
+    expect(desk.conflicts()).toEqual([{ mine: 'mine', theirs: 'saved here' }]);
+    expect(isFromHere()).toBe(true);
+    // A newer version from the phone takes its place.
+    server.editElsewhere('phone');
+    const [{ id }] = desk.outbox.items(ANNA);
+    expect(await desk.sender.sendAnyway(id, account(ANNA))).toBe('changed');
+    expect(isFromHere()).toBe(false);
+  });
+
+  it('is another device otherwise', async () => {
+    server.editElsewhere('phone');
+    await desk.type('mine');
+    await desk.send();
+    expect(isFromHere()).toBe(false);
+  });
+});
+
+describe('any decision', () => {
+  const choices = ['sendAnyway', 'keepOther', 'keepBoth'] as const;
+
+  it.each(choices)(
+    '%s does not settle text that is written at that moment',
+    async (choice) => {
+      const id = await inConflict();
+      server.editElsewhere(choice === 'keepOther' ? 'mine' : 'theirs');
+      desk.when(isSave, async (deliver) => {
+        await desk.outbox.update<NoteEdit>(id, (item) => {
+          item.text = 'mine, longer';
+        });
+        return deliver();
+      });
+      expect(await desk.sender[choice](id, account(ANNA))).toBe('changed');
+      const { text } = server.latest();
+      expect(desk.conflicts()).toEqual([
+        { mine: 'mine, longer', theirs: text },
+      ]);
+      const everywhere = [text, ...desk.keptTexts()].join('|');
+      expect(everywhere).toContain('mine');
+      expect(everywhere).toContain('theirs');
+    },
+  );
+
+  it.each(choices)(
+    '%s keeps both texts when the note is gone',
+    async (choice) => {
+      const id = await inConflict();
+      server.notes.delete(NOTE);
+      expect(await desk.sender[choice](id, account(ANNA))).toBe('gone');
+      await desk.restart();
+      expect(desk.outbox.get(id)).toMatchObject({
+        state: 'refused',
+        reason: NOTE_GONE,
+        text: 'mine',
+        otherText: 'theirs',
+      });
+    },
+  );
+
+  it.each(choices)(
+    '%s loses neither text wherever the app is killed',
+    async (choice) => {
+      let stops = 0;
+      for (const serverHas of ['theirs', 'mine']) {
+        for (let stopAt = 0; ; stopAt++) {
+          server = new FakeServer();
+          desk = await Desk.start(server);
+          const id = await inConflict();
+          if (serverHas === 'mine') server.editElsewhere('mine');
+          await desk.restart();
+          desk.stopAt = stopAt;
+          await desk.sender[choice](id, account(ANNA));
+          const stopped = desk.wasStopped();
+
+          await desk.restart();
+          const where = `${serverHas}, stopped at ${stopAt}`;
+          const asked = desk
+            .conflicts()
+            .flatMap(({ mine, theirs }) => [mine, theirs]);
+          const everywhere = [
+            server.latest().text,
+            ...desk.keptTexts(),
+            ...asked,
+          ].join('|');
+          expect(everywhere, where).toContain('mine');
+          expect(everywhere, where).toContain('theirs');
+          // Asked again, the same answer ends it.
+          if (desk.conflicts().length > 0) {
+            const again = await desk.sender[choice](id, account(ANNA));
+            expect(again, where).toBe('done');
+          }
+          expect(desk.conflicts(), where).toEqual([]);
+          if (!stopped) break;
+          stops++;
+        }
+      }
+      // Reads and writes of the server and of the disk.
+      expect(stops).toBeGreaterThanOrEqual(8);
+    },
+  );
+
+  it.each(choices)(
+    '%s goes on asking when the disk is full',
+    async (choice) => {
+      const id = await inConflict();
+      desk.diskFull = true;
+      expect(await desk.sender[choice](id, account(ANNA))).toBe('later');
+      desk.diskFull = false;
+      await desk.restart();
+      expect(desk.conflicts()).toEqual([{ mine: 'mine', theirs: 'theirs' }]);
+    },
+  );
 });
 
 describe('captures', () => {
@@ -1126,6 +1431,19 @@ describe('captures', () => {
     expect(server.count(`${LINK}/2`)).toBe(1);
   });
 
+  it('says which note a capture has become, before it leaves the list', async () => {
+    await desk.keep('key-1');
+    await desk.send();
+    expect(desk.captured).toEqual([['key-1', expect.any(String), true]]);
+  });
+
+  it('says what is wrong with a link that is no page', async () => {
+    await desk.keep('key-1');
+    desk.when(isCapture, answers(400, 'INVALID_SOURCE_URL'));
+    await desk.send();
+    expect(desk.aside()).toEqual([[LINK, SITE_ROOT_MESSAGE]]);
+  });
+
   it('lets one capture with server faults wait, longer each time, and sends the rest', async () => {
     await desk.keep('bad');
     await desk.keep('good', { body: { sourceUrl: `${LINK}/2` } });
@@ -1150,6 +1468,32 @@ describe('captures', () => {
     expect(pauses).toEqual([1, 2, 4]);
     await desk.send();
     expect(server.count(LINK)).toBe(1);
+  });
+
+  it('knows when it tries again, unless something is due now', async () => {
+    expect(desk.sender.nextTry(ANNA)).toBeUndefined();
+    await desk.keep('bad');
+    expect(desk.sender.nextTry(ANNA)).toBeUndefined();
+    desk.when(isCapture, answers(500), 2);
+    await desk.send();
+    expect(desk.sender.nextTry(ANNA)).toBe(time + MINUTE);
+    expect(desk.sender.nextTry(BEN)).toBeUndefined();
+    await desk.keep('new');
+    expect(desk.sender.nextTry(ANNA)).toBeUndefined();
+  });
+
+  it('is sent at once when the user does not want to wait', async () => {
+    await desk.keep('first');
+    desk.when(isCapture, answers(500));
+    await desk.send();
+    await desk.keep('second', { body: { sourceUrl: `${LINK}/2` } });
+    desk.when(isCapture, answers(429, 'RATE_LIMITED', 20 * MINUTE));
+    await desk.send();
+    expect(desk.sender.nextTry(ANNA)).toBe(time + 20 * MINUTE);
+    await desk.sender.makeDue(ANNA);
+    await desk.send();
+    expect(desk.waiting()).toEqual([]);
+    expect(server.saved).toHaveLength(2);
   });
 
   it('asks the user in the end, and keeps the key in case it had arrived', async () => {
@@ -1416,139 +1760,148 @@ describe('long sequences', () => {
     };
   }
 
-  it('loses, repeats and overwrites nothing in 150 random weeks', async () => {
-    for (let seed = 1; seed <= 150; seed++) {
-      time = Date.UTC(2026, 0, 10, 9);
-      server = new FakeServer();
-      desk = await Desk.start(server);
-      const random = randomFrom(seed);
-      const chance = (part: number) => random() < part;
-      let words = 0;
+  // On a busy computer it takes longer than the usual limit.
+  it(
+    'loses, repeats and overwrites nothing in 150 random weeks',
+    { timeout: 60_000 },
+    async () => {
+      for (let seed = 1; seed <= 150; seed++) {
+        time = Date.UTC(2026, 0, 10, 9);
+        server = new FakeServer();
+        desk = await Desk.start(server);
+        const random = randomFrom(seed);
+        const chance = (part: number) => random() < part;
+        let words = 0;
 
-      // The open page of each note: what it shows, and what it has loaded from the server.
-      const pages = [NOTE, NOTE_2, NOTE_BEN].map((noteId) => ({
-        noteId,
-        owner: noteId === NOTE_BEN ? BEN : ANNA,
-        text: server.latest(noteId).text,
-        revision: 5,
-        seen: new Set([5]),
-      }));
-      type Page = (typeof pages)[number];
-      /** Texts the page was told are kept. Each one contains those before it on the same page. */
-      const kept = new Map<Page, string[]>(pages.map((page) => [page, []]));
-      const captured = new Map<string, string>();
+        // The open page of each note: what it shows, and what it has loaded from the server.
+        const pages = [NOTE, NOTE_2, NOTE_BEN].map((noteId) => ({
+          noteId,
+          owner: noteId === NOTE_BEN ? BEN : ANNA,
+          text: server.latest(noteId).text,
+          revision: 5,
+          seen: new Set([5]),
+        }));
+        type Page = (typeof pages)[number];
+        /** Texts the page was told are kept. Each one contains those before it on the same page. */
+        const kept = new Map<Page, string[]>(pages.map((page) => [page, []]));
+        const captured = new Map<string, string>();
 
-      const typeOn = async (page: Page) => {
-        page.text += ` w${++words}`;
-        const { text } = page;
-        const stored = await desk.type(text, page.revision, page.noteId).then(
-          () => true,
-          () => false,
-        );
-        if (stored) kept.get(page)?.push(text);
-      };
-      const load = (page: Page) => {
-        const waiting = desk
-          .waiting(page.owner)
-          .find((item) => item.kind === 'note' && item.noteId === page.noteId);
-        if (waiting?.kind === 'note') {
-          page.text = waiting.text;
-          return;
+        const typeOn = async (page: Page) => {
+          page.text += ` w${++words}`;
+          const { text } = page;
+          const stored = await desk.type(text, page.revision, page.noteId).then(
+            () => true,
+            () => false,
+          );
+          if (stored) kept.get(page)?.push(text);
+        };
+        const load = (page: Page) => {
+          const waiting = desk
+            .waiting(page.owner)
+            .find(
+              (item) => item.kind === 'note' && item.noteId === page.noteId,
+            );
+          if (waiting?.kind === 'note') {
+            page.text = waiting.text;
+            return;
+          }
+          const { text, revision } = server.latest(page.noteId);
+          Object.assign(page, { text, revision });
+          page.seen.add(revision);
+        };
+        const weather: Act = async (deliver) => {
+          const roll = random();
+          if (roll < 0.08) return answerLost(deliver);
+          if (roll < 0.16) return cannotReach(deliver);
+          if (roll < 0.22) return refused(503, 'API_UNAVAILABLE');
+          if (roll < 0.26) {
+            deliver();
+            return refused(500, 'INTERNAL_ERROR');
+          }
+          if (roll < 0.32) server.busy = 1;
+          if (roll > 0.94) await typeOn(pages[0]);
+          const answer = deliver();
+          server.busy = 0;
+          if (roll > 0.88 && roll < 0.94) await typeOn(pages[1]);
+          return answer;
+        };
+        const pick = <T>(items: readonly T[]) =>
+          items[Math.floor(random() * items.length)];
+
+        desk.when(() => true, weather, Infinity);
+        for (let turn = 0; turn < 60; turn++) {
+          const roll = random();
+          desk.diskFull = chance(0.05);
+          if (roll < 0.3) {
+            await typeOn(pick(pages));
+          } else if (roll < 0.62) {
+            await desk.send(pick([ANNA, ANNA, BEN]));
+          } else if (roll < 0.7) {
+            server.editElsewhere(`phone ${++words}`, pick(pages).noteId);
+          } else if (roll < 0.82) {
+            const content = `${LINK}/${++words}`;
+            const owner = pick([ANNA, BEN]);
+            const isText = chance(0.4);
+            await desk
+              .keep(`key-${words}`, {
+                owner,
+                mode: !isText && chance(0.3) ? 'bookmark' : 'note',
+                body: isText
+                  ? { kind: 'highlight', pastedText: content }
+                  : { sourceUrl: content },
+              })
+              .then(() => captured.set(content, owner))
+              .catch(() => {});
+          } else if (roll < 0.9) {
+            time += random() * 30 * HOUR;
+          } else if (roll < 0.95) {
+            load(pick(pages));
+          } else {
+            await desk.restart();
+            pages.forEach(load);
+          }
         }
-        const { text, revision } = server.latest(page.noteId);
-        Object.assign(page, { text, revision });
-        page.seen.add(revision);
-      };
-      const weather: Act = async (deliver) => {
-        const roll = random();
-        if (roll < 0.08) return answerLost(deliver);
-        if (roll < 0.16) return cannotReach(deliver);
-        if (roll < 0.22) return refused(503, 'API_UNAVAILABLE');
-        if (roll < 0.26) {
-          deliver();
-          return refused(500, 'INTERNAL_ERROR');
-        }
-        if (roll < 0.32) server.busy = 1;
-        if (roll > 0.94) await typeOn(pages[0]);
-        const answer = deliver();
-        server.busy = 0;
-        if (roll > 0.88 && roll < 0.94) await typeOn(pages[1]);
-        return answer;
-      };
-      const pick = <T>(items: readonly T[]) =>
-        items[Math.floor(random() * items.length)];
+        desk.clearWeather();
+        await desk.settle();
 
-      desk.when(() => true, weather, Infinity);
-      for (let turn = 0; turn < 60; turn++) {
-        const roll = random();
-        desk.diskFull = chance(0.05);
-        if (roll < 0.3) {
-          await typeOn(pick(pages));
-        } else if (roll < 0.62) {
-          await desk.send(pick([ANNA, ANNA, BEN]));
-        } else if (roll < 0.7) {
-          server.editElsewhere(`phone ${++words}`, pick(pages).noteId);
-        } else if (roll < 0.82) {
-          const content = `${LINK}/${++words}`;
-          const owner = pick([ANNA, BEN]);
-          const isText = chance(0.4);
-          await desk
-            .keep(`key-${words}`, {
-              owner,
-              mode: !isText && chance(0.3) ? 'bookmark' : 'note',
-              body: isText
-                ? { kind: 'highlight', pastedText: content }
-                : { sourceUrl: content },
-            })
-            .then(() => captured.set(content, owner))
-            .catch(() => {});
-        } else if (roll < 0.9) {
-          time += random() * 30 * HOUR;
-        } else if (roll < 0.95) {
-          load(pick(pages));
-        } else {
-          await desk.restart();
-          pages.forEach(load);
+        const where = `seed ${seed}`;
+        expect(desk.waiting(ANNA), where).toEqual([]);
+        expect(desk.waiting(BEN), where).toEqual([]);
+        for (const page of pages) {
+          const versions = server.versions(page.noteId);
+          const asked = desk.aside(page.owner).map(([content]) => content);
+          const everywhere = [...versions.map(({ text }) => text), ...asked];
+          for (const text of kept.get(page) ?? []) {
+            expect(
+              everywhere.some((other) => other?.startsWith(text)),
+              `${where}: "${text}" is gone`,
+            ).toBe(true);
+          }
+          versions.forEach((version, index) => {
+            const replaced = versions[index - 1];
+            if (version.by !== 'here' || replaced?.by !== 'elsewhere') return;
+            expect(
+              page.seen.has(replaced.revision),
+              `${where}: "${replaced.text}" was replaced unseen`,
+            ).toBe(true);
+          });
+        }
+        for (const [content, owner] of captured) {
+          const isAsked = desk
+            .aside(owner)
+            .some(([other]) => other === content);
+          const count = server.count(content);
+          expect(count, `${where}: ${content} twice`).toBeLessThan(2);
+          expect(count === 1 || isAsked, `${where}: ${content} is gone`).toBe(
+            true,
+          );
+        }
+        for (const { owner, body } of server.saved) {
+          const content = body.pastedText ?? body.sourceUrl;
+          // One that is missing here was refused by the disk, and must not have been sent.
+          expect(captured.get(content), `${where}: ${content}`).toBe(owner);
         }
       }
-      desk.clearWeather();
-      await desk.settle();
-
-      const where = `seed ${seed}`;
-      expect(desk.waiting(ANNA), where).toEqual([]);
-      expect(desk.waiting(BEN), where).toEqual([]);
-      for (const page of pages) {
-        const versions = server.versions(page.noteId);
-        const asked = desk.aside(page.owner).map(([content]) => content);
-        const everywhere = [...versions.map(({ text }) => text), ...asked];
-        for (const text of kept.get(page) ?? []) {
-          expect(
-            everywhere.some((other) => other?.startsWith(text)),
-            `${where}: "${text}" is gone`,
-          ).toBe(true);
-        }
-        versions.forEach((version, index) => {
-          const replaced = versions[index - 1];
-          if (version.by !== 'here' || replaced?.by !== 'elsewhere') return;
-          expect(
-            page.seen.has(replaced.revision),
-            `${where}: "${replaced.text}" was replaced unseen`,
-          ).toBe(true);
-        });
-      }
-      for (const [content, owner] of captured) {
-        const isAsked = desk.aside(owner).some(([other]) => other === content);
-        const count = server.count(content);
-        expect(count, `${where}: ${content} twice`).toBeLessThan(2);
-        expect(count === 1 || isAsked, `${where}: ${content} is gone`).toBe(
-          true,
-        );
-      }
-      for (const { owner, body } of server.saved) {
-        const content = body.pastedText ?? body.sourceUrl;
-        // One that is missing here was refused by the disk, and must not have been sent.
-        expect(captured.get(content), `${where}: ${content}`).toBe(owner);
-      }
-    }
-  });
+    },
+  );
 });

@@ -17,6 +17,7 @@ export interface LifecycleWindow {
   isMinimized(): boolean;
   restore(): void;
   isDestroyed?(): boolean;
+  isVisible?(): boolean;
 }
 
 export interface LifecycleApp {
@@ -36,8 +37,13 @@ export interface BackgroundLifecycleOptions {
   // Whether a tray icon exists to bring the window back. Read when a close happens, because the
   // tray is created after the first window. Defaults to true.
   hasTray?: () => boolean;
-  // Called once, the first time a window is hidden to the tray on Windows or Linux.
-  onFirstHide?: () => void;
+  // Whether other windows are open, which the user may still be reading in.
+  hasOtherWindows?: () => boolean;
+  // Whether the user wants the app to go on without its window (Windows and Linux). Defaults to true.
+  keepRunning?: () => boolean;
+  // Called when a window is hidden to the tray on Windows or Linux, until the user has seen why.
+  // `shown` says that they have: a hint that never appeared does not count.
+  onFirstHide?: (shown: () => void) => void;
   // The caller persists the "hint already shown" flag.
   hasShownHint?: () => boolean;
   setShownHint?: () => void;
@@ -56,7 +62,13 @@ export function showWindow(window: LifecycleWindow): void {
 export function createBackgroundLifecycle(options: BackgroundLifecycleOptions) {
   let quitting = false;
   let current: LifecycleWindow | undefined;
+  // The user has closed the main window, and it is only hidden because another one was open.
+  let endsWithOthers = false;
   const hasTray = options.hasTray ?? (() => true);
+  const keepRunning = options.keepRunning ?? (() => true);
+  // Whether the app goes on when no window of it can be seen.
+  const staysInBackground = () =>
+    options.platform === 'darwin' || (hasTray() && keepRunning());
 
   // Called when the app really quits: app 'before-quit' (macOS, Windows and Linux menu Quit),
   // the updater's 'before-quit-for-update', or a Windows shutdown, restart or log-off.
@@ -78,24 +90,39 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions) {
     window.on('session-end', () => markQuitting());
     window.on('close', (event) => {
       if (quitting) return;
-      // Without a tray there is no way back to a hidden window on Windows or Linux, so quit.
-      // macOS keeps the window hidden: the dock icon brings it back.
-      if (!hasTray() && options.platform !== 'darwin') {
-        markQuitting();
+      // Without a tray there is no way back to a hidden window on Windows or Linux, so quit. The
+      // user can also ask for it. macOS keeps the window hidden: the dock icon brings it back.
+      event.preventDefault();
+      if (!staysInBackground()) {
+        if (options.hasOtherWindows?.()) {
+          // The last of them ends the app (otherWindowClosed).
+          endsWithOthers = true;
+          window.hide();
+          return;
+        }
+        // The window stays until every page may go (safe-quit.ts). If the user decides to keep
+        // writing somewhere, the app must not go on without it.
         options.app.quit();
         return;
       }
-      event.preventDefault();
       window.hide();
       if (
         hasTray() &&
         TRAY_HINT_PLATFORMS.has(options.platform) &&
         !options.hasShownHint?.()
       ) {
-        options.setShownHint?.();
-        options.onFirstHide?.();
+        options.onFirstHide?.(() => options.setShownHint?.());
       }
     });
+  }
+
+  // Called when one of the other windows has closed, quick capture as well. The main window may have
+  // been closed before it, and then this was the last one.
+  function otherWindowClosed(): void {
+    if (quitting || !endsWithOthers || staysInBackground()) return;
+    const isShown = !current?.isDestroyed?.() && current?.isVisible?.();
+    if (options.hasOtherWindows?.() || isShown) return;
+    options.app.quit();
   }
 
   // The updater closes windows itself after this event, so it must mark the quit first.
@@ -112,6 +139,7 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions) {
     markQuitting,
     cancelQuit,
     attach,
+    otherWindowClosed,
     attachUpdater,
     show: showWindow,
     isQuitting: () => quitting,

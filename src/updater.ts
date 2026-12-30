@@ -27,7 +27,16 @@ export interface StartAutoUpdatesOptions {
   platform: NodeJS.Platform;
   updateElectronApp: (options: IUpdateElectronAppOptions) => unknown;
   updateSourceType: UpdateSourceType.ElectronPublicUpdateService;
+  /** An update has been downloaded. The version is undefined when the release has another name. */
+  onDownloaded(version: string | undefined): void;
   log: UpdaterLogger;
+}
+
+/** Windows names the version alone, macOS the title of the release. */
+export function versionIn(releaseName: unknown): string | undefined {
+  return typeof releaseName === 'string'
+    ? /\d+\.\d+\.\d+(?:-[0-9a-z]+(?:[.-][0-9a-z]+)*)?/i.exec(releaseName)?.[0]
+    : undefined;
 }
 
 // Starts periodic update checks for packaged Windows and macOS builds. Returns
@@ -50,6 +59,9 @@ export function startAutoUpdates(options: StartAutoUpdatesOptions): boolean {
       },
       updateInterval: UPDATE_INTERVAL,
       notifyUser: true,
+      // The package's own box does not name the app, and Esc restarts it.
+      onNotifyUser: ({ releaseName }) =>
+        options.onDownloaded(versionIn(releaseName)),
       logger: options.log,
     });
     return true;

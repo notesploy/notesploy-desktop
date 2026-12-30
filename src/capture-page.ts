@@ -1,86 +1,45 @@
-import { singleHttpUrl } from './quick-capture';
+import type { CaptureStart } from './capture-clipboard';
+import { loneLink, onlyLink } from './capture-input';
+import { connectionProblem } from './connection-words';
+import { PAGE_FONT, PAGE_THEME } from './page-theme';
 
-// The quick capture window while Notesploy is offline: a small form of the shell's own. What it
-// saves goes to the outbox and is sent later. Like the offline page it is a data: page; its
-// controls are driven by the preload, and it runs no script.
+// The quick capture form: a small page of the shell's own, online and offline. It is a data: page,
+// so it is there at once, asks the network for nothing, and keeps what is on the clipboard on this
+// computer until it is saved. Its controls are driven by the preload, and it runs no script.
 
-export const CAPTURE_CHANNEL = 'notesploy:offline-capture';
-export const CAPTURE_TYPED_CHANNEL = 'notesploy:offline-capture-typed';
-export const CAPTURE_NOTICE_CHANNEL = 'notesploy:offline-capture-notice';
-export const EARLIER_TEXT_NOTICE =
-  'This is what you wrote earlier. Save it first, or replace it.';
+/** The form to the main process. */
+export const CAPTURE_CHANNEL = 'notesploy:capture-save';
+export const CAPTURE_TYPED_CHANNEL = 'notesploy:capture-typed';
+export const CAPTURE_FINISH_CHANNEL = 'notesploy:capture-finish';
+/** The main process to the form. */
+export const CAPTURE_SHOW_CHANNEL = 'notesploy:capture-show';
 
-export const HIGHLIGHT_MIN = 20;
-export const HIGHLIGHT_MAX = 60_000;
+/** What the form is told while it is open. */
+export type CaptureShow =
+  /** New content, for a form that holds nothing of the user's own. */
+  | { type: 'start'; start: CaptureStart }
+  | { type: 'notice'; text: string }
+  /** A line about the connection, or nothing while there is one. */
+  | { type: 'connection'; line: string }
+  | { type: 'theme'; dark: boolean };
 
-export interface CaptureContent {
-  url?: string;
-  text?: string;
-}
+export type CaptureReply =
+  | { state: 'saved'; title: string; text: string; canOpen: boolean }
+  /** Nothing is saved. The form keeps the text and says why. */
+  | { state: 'refused'; message: string };
 
-/** What the share page's address holds: the link or the text from the clipboard. */
-export function captureContent(shareUrl: string): CaptureContent {
-  const params = URL.parse(shareUrl)?.searchParams;
-  return {
-    url: params?.get('url') ?? undefined,
-    text: params?.get('text') ?? undefined,
-  };
-}
+export type CaptureFinish = 'open' | 'close';
 
-/**
- * The clipboard itself, because the address has room for only the beginning of a long text. One
- * character more than allowed stays in, so that the form says it is too long.
- */
-export const clipboardContent = (text: string): CaptureContent => ({
-  text: text.trim().slice(0, HIGHLIGHT_MAX + 1),
-});
+export const NOT_KEPT =
+  'This could not be saved on this computer. Copy your text before you close this window.';
 
-export interface CaptureInput {
-  mode: 'note' | 'bookmark';
-  body: Record<string, string>;
-}
+export type CaptureConnection = 'online' | 'offline' | 'unreachable';
 
-export type CaptureCheck =
-  | { ok: true; capture: CaptureInput }
-  | { ok: false; message: string };
-
-/** Turns what the form sent into the request the server will get, or says what is wrong. */
-export function parseCapture(value: unknown): CaptureCheck {
-  const { text, linkOnly } = (value ?? {}) as {
-    text?: unknown;
-    linkOnly?: unknown;
-  };
-  const content = typeof text === 'string' ? text.trim() : '';
-  if (content === '') return { ok: false, message: 'Add a link or some text.' };
-  const url = singleHttpUrl(content);
-  if (url !== undefined) {
-    return {
-      ok: true,
-      capture: {
-        mode: linkOnly === true ? 'bookmark' : 'note',
-        body: { sourceUrl: url },
-      },
-    };
-  }
-  if (linkOnly === true) {
-    return { ok: false, message: 'This is not a link. Use Save instead.' };
-  }
-  if (content.length < HIGHLIGHT_MIN) {
-    return {
-      ok: false,
-      message: `Add a link, or at least ${HIGHLIGHT_MIN} characters of text.`,
-    };
-  }
-  if (content.length > HIGHLIGHT_MAX) {
-    return { ok: false, message: 'This text is too long to save in one go.' };
-  }
-  return {
-    ok: true,
-    capture: {
-      mode: 'note',
-      body: { kind: 'highlight', pastedText: content },
-    },
-  };
+/** The quiet line under the field while Notesploy cannot be reached. */
+export function connectionLine(connection: CaptureConnection): string {
+  if (connection === 'online') return '';
+  const what = connectionProblem(connection === 'unreachable');
+  return `${what}. What you save is kept on this computer and sent later.`;
 }
 
 const escapeHtml = (text: string) =>
@@ -90,152 +49,327 @@ const escapeHtml = (text: string) =>
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;');
 
+// The title lies in the strip that moves the window, clear of the window's own buttons.
 const STYLES = `
-  html { color-scheme: light; --bg: #fbfaff; --card: #ffffff; --fg: #17121f; --muted: #5b536a; --line: #d5cbe4; --accent: #623cad; --accent-fg: #ffffff; --hover: #eee8fb; --bad: #b42318; }
-  html.dark { color-scheme: dark; --bg: #141019; --card: #231b2d; --fg: #f3edf9; --muted: #c5b8d2; --line: #423450; --accent: #b79af5; --accent-fg: #17121f; --hover: #342747; --bad: #fda29b; }
+  ${PAGE_THEME}
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
   body {
     display: flex;
     flex-direction: column;
-    padding: 56px 28px 28px;
     background: var(--bg);
     color: var(--fg);
-    font: 15px/1.5 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+    font: 14px/20px ${PAGE_FONT};
+    -webkit-font-smoothing: antialiased;
   }
-  .drag { position: fixed; inset: 0 0 auto; height: 40px; app-region: drag; }
-  h1 { margin: 0 0 4px; font-size: 20px; font-weight: 600; }
-  p { margin: 0 0 20px; color: var(--muted); }
-  form { display: flex; flex: 1; flex-direction: column; min-height: 0; }
-  label { margin-bottom: 6px; font-weight: 500; }
+  [hidden] { display: none !important; }
+  header {
+    flex: none;
+    display: flex;
+    align-items: center;
+    height: env(titlebar-area-height, 40px);
+    margin-left: env(titlebar-area-x, 0);
+    width: env(titlebar-area-width, 100%);
+    padding: 0 16px;
+    app-region: drag;
+  }
+  h1 { margin: 0; color: var(--muted); font-size: 13px; font-weight: 600; }
+  p { margin: 0; }
+  form { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 0 16px 16px; }
   textarea {
     flex: 1;
-    min-height: 120px;
-    padding: 12px;
-    border: 1px solid var(--line);
+    min-height: 64px;
+    width: 100%;
+    padding: 12px 14px;
+    border: 1px solid var(--field-line);
     border-radius: 10px;
     background: var(--card);
     color: inherit;
-    font: inherit;
+    font: 16px/24px ${PAGE_FONT};
     resize: none;
   }
-  textarea:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  #message { min-height: 24px; margin: 8px 0; color: var(--bad); }
-  #message.done { color: var(--fg); }
-  .actions { display: flex; gap: 8px; }
+  textarea::placeholder { color: var(--muted); opacity: 1; }
+  textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+  textarea[aria-invalid] { border-color: var(--bad); }
+  textarea[aria-invalid]:focus-visible { outline-color: var(--bad); }
+  #message { min-height: 20px; margin: 8px 0; color: var(--muted); overflow-wrap: anywhere; }
+  #message.bad { color: var(--bad); }
+  #message.note { color: var(--fg); }
+  footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+  .hint { color: var(--muted); font-size: 13px; }
+  kbd {
+    padding: 1px 5px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: var(--card);
+    font: 12px/16px ${PAGE_FONT};
+  }
+  .actions { display: flex; gap: 8px; margin-left: auto; }
   button {
-    padding: 9px 18px;
+    min-height: 36px;
+    padding: 7px 16px;
     border: 1px solid var(--line);
     border-radius: 10px;
     background: transparent;
     color: inherit;
-    font: inherit;
-    font-weight: 500;
+    font: 500 14px/20px ${PAGE_FONT};
+    white-space: nowrap;
   }
   button:hover { background: var(--hover); }
   button.main { border-color: transparent; background: var(--accent); color: var(--accent-fg); }
-  button:disabled { opacity: 0.5; }
+  button.main:hover { background: var(--accent-hover); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button:disabled { opacity: 0.6; }
+  button.main:disabled { background: var(--accent); }
+  #done {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 8px 24px 40px;
+    text-align: center;
+  }
+  #done svg { flex: none; width: 36px; height: 36px; margin-bottom: 12px; color: var(--accent); }
+  h2 { margin: 0 0 4px; font-size: 18px; line-height: 24px; font-weight: 600; }
+  #done-text { margin-bottom: 16px; color: var(--muted); }
+  #done .hint { margin-top: 12px; }
 `;
 
-export function renderCapturePage(
-  content: CaptureContent,
-  dark: boolean,
-): string {
+const CHECK = `<svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="18" r="16"/><path d="m11.5 18.5 4.5 4.5 9-10"/></svg>`;
+
+export interface CapturePageOptions {
+  start: CaptureStart;
+  dark: boolean;
+  /** From connectionLine(). */
+  connection: string;
+  isMac: boolean;
+}
+
+export function renderCapturePage({
+  start,
+  dark,
+  connection,
+  isMac,
+}: CapturePageOptions): string {
+  const notice = start.notice ?? '';
+  const isLink = loneLink(start.text) !== undefined;
+  const hidden = (when: boolean) => (when ? ' hidden' : '');
   return `<!DOCTYPE html>
 <html lang="en"${dark ? ' class="dark"' : ''}>
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
-  <title>Notesploy</title>
+  <title>Quick capture</title>
   <style>${STYLES}</style>
 </head>
 <body>
-  <div class="drag" aria-hidden="true"></div>
-  <h1>Save to Notesploy</h1>
-  <p>You’re offline. This is kept on this computer and saved when you’re back online.</p>
+  <header><h1>Quick capture</h1></header>
   <form id="notesploy-capture">
-    <label for="text">Link or text</label>
-    <textarea id="text" autofocus>${escapeHtml(content.url ?? content.text ?? '')}</textarea>
-    <div id="message" role="status"></div>
-    <div class="actions">
-      <button type="submit" class="main">Save</button>
-      <button type="button" id="link-only">Save link only</button>
-    </div>
+    <textarea id="text" autofocus aria-label="Link or text" aria-describedby="message hint" placeholder="Paste a link or write something">
+${escapeHtml(start.text)}</textarea>
+    <p id="message" role="status" class="${notice === '' ? '' : 'note'}" data-connection="${escapeHtml(connection)}">${escapeHtml(notice || connection)}</p>
+    <footer>
+      <p class="hint" id="hint"><span id="link-key"${hidden(!isLink)}><kbd>Enter</kbd></span><span id="text-key"${hidden(isLink)}><kbd>${isMac ? '⌘' : 'Ctrl'}</kbd> <kbd>Enter</kbd></span> to save · <kbd>Esc</kbd> to close</p>
+      <div class="actions">
+        <button type="button" id="link-only"${hidden(onlyLink(start.text) === undefined)}>Save link only</button>
+        <button type="submit" id="save" class="main">Save</button>
+      </div>
+    </footer>
   </form>
+  <section id="done" aria-labelledby="done-title" hidden>
+    ${CHECK}
+    <h2 id="done-title"></h2>
+    <p id="done-text"></p>
+    <button type="button" id="open" class="main" aria-describedby="done-title done-text">Open</button>
+    <button type="button" id="close" class="main" aria-describedby="done-title done-text">Close</button>
+    <p class="hint"><kbd>Esc</kbd> to close</p>
+  </section>
 </body>
 </html>`;
 }
 
-export function capturePageUrl(content: CaptureContent, dark: boolean): string {
+export function capturePageUrl(options: CapturePageOptions): string {
   // Half a character, as a cut can leave it, cannot be encoded.
-  const page = renderCapturePage(content, dark).toWellFormed();
+  const page = renderCapturePage(options).toWellFormed();
   return `data:text/html;charset=utf-8,${encodeURIComponent(page)}`;
 }
 
-export type CaptureReply = { ok: true } | { ok: false; message: string };
-
 export interface CaptureFormDeps {
   save(value: { text: string; linkOnly: boolean }): Promise<CaptureReply>;
-  /** Whether the form holds text of the user's own that is not kept yet. */
+  /** Whether the form holds text of the user's own that is not saved yet. */
   typed(hasOwnText: boolean): void;
-  onNotice(show: (message: string) => void): void;
+  finish(action: CaptureFinish): void;
+  onShow(listener: (show: CaptureShow) => void): void;
 }
+
+/** How long "Saved" stays when nobody touches the window. */
+export const CLOSE_AFTER_MS = 2_500;
+/** The Enter that saved may be pressed twice. That is no wish to open the note. */
+export const ENTER_RESTS_MS = 700;
 
 /** Drives the form. Runs in the preload, and only on this page. */
 export function connectCaptureForm({
   save,
   typed,
-  onNotice,
+  finish,
+  onShow,
 }: CaptureFormDeps): void {
   if (window.location.protocol !== 'data:') return;
-  const form = document.getElementById('notesploy-capture');
-  const text = document.getElementById('text') as HTMLTextAreaElement | null;
-  const message = document.getElementById('message');
-  const linkOnly = document.getElementById('link-only');
-  if (!form || !text || !message || !linkOnly) return;
-  const buttons = [...form.querySelectorAll('button')];
+  const element = <T extends HTMLElement>(id: string) =>
+    document.getElementById(id) as T | null;
+  const form = element('notesploy-capture');
+  const text = element<HTMLTextAreaElement>('text');
+  const message = element('message');
+  const linkKey = element('link-key');
+  const textKey = element('text-key');
+  const linkOnly = element<HTMLButtonElement>('link-only');
+  const saveButton = element<HTMLButtonElement>('save');
+  const done = element('done');
+  const doneTitle = element('done-title');
+  const doneText = element('done-text');
+  const openButton = element<HTMLButtonElement>('open');
+  const closeButton = element<HTMLButtonElement>('close');
+  if (!form || !text || !message || !linkKey || !textKey || !linkOnly) return;
+  if (!saveButton || !done || !doneTitle || !doneText) return;
+  if (!openButton || !closeButton) return;
 
+  let phase: 'writing' | 'saving' | 'done' = 'writing';
   let hasOwnText = false;
+  let doneAt = 0;
+
   const setOwnText = (own: boolean) => {
     hasOwnText = own;
     typed(own);
   };
+  const say = (line: string, tone: 'note' | 'bad' | '' = '') => {
+    message.textContent = line || (message.dataset.connection ?? '');
+    message.className = line ? tone : '';
+    if (tone === 'bad') text.setAttribute('aria-invalid', 'true');
+    else text.removeAttribute('aria-invalid');
+  };
+  /** Which key saves, and whether there is one link that could be saved alone. */
+  const describe = () => {
+    const isLink = loneLink(text.value) !== undefined;
+    linkKey.hidden = !isLink;
+    textKey.hidden = isLink;
+    linkOnly.hidden = onlyLink(text.value) === undefined;
+  };
+  /** What was copied is selected, so that typing replaces it, as in an address bar. */
+  const selectAll = () => {
+    text.focus();
+    text.select();
+    text.scrollTop = 0;
+  };
+  const setBusy = (busy: boolean) => {
+    text.readOnly = busy;
+    linkOnly.disabled = busy;
+    saveButton.disabled = busy;
+    saveButton.textContent = busy ? 'Saving…' : 'Save';
+  };
+
   // A reload shows the form as it was at first.
   setOwnText(false);
+  selectAll();
+
   text.addEventListener('input', () => {
     setOwnText(text.value !== text.defaultValue && text.value.trim() !== '');
+    say('');
+    describe();
   });
-  // The main process then asks before the window is closed (askBeforeLeaving).
+  // The main process then asks before the window is closed. While the text is being saved, it is
+  // safe with the main process.
   window.addEventListener('beforeunload', (event) => {
-    if (hasOwnText) event.preventDefault();
-  });
-  onNotice((notice) => {
-    if (!text.readOnly) message.textContent = notice;
+    if (hasOwnText && phase === 'writing') event.preventDefault();
   });
 
+  // "Saved" goes away by itself, but not from under somebody's hands.
+  let closing: ReturnType<typeof setTimeout> | undefined;
+  const stay = () => clearTimeout(closing);
+  const closeSoon = () => {
+    stay();
+    if (phase === 'done') {
+      closing = setTimeout(() => finish('close'), CLOSE_AFTER_MS);
+    }
+  };
+  const isResting = () => Date.now() - doneAt < ENTER_RESTS_MS;
+  let pointer: string | undefined;
+  window.addEventListener('pointermove', (event) => {
+    // The browser also reports a pointer that rests while the page changes under it.
+    const place = `${event.screenX},${event.screenY}`;
+    if (pointer !== undefined && place !== pointer) stay();
+    pointer = place;
+  });
+  document.documentElement.addEventListener('pointerleave', closeSoon);
+  window.addEventListener('blur', closeSoon);
+  window.addEventListener(
+    'keydown',
+    (event) => {
+      if (phase !== 'done') return;
+      // The key that saved, still held down.
+      if (event.repeat) event.preventDefault();
+      else if (!isResting()) stay();
+    },
+    true,
+  );
+
+  const show = (reply: Extract<CaptureReply, { state: 'saved' }>) => {
+    phase = 'done';
+    doneAt = Date.now();
+    setOwnText(false);
+    doneTitle.textContent = reply.title;
+    doneText.textContent = reply.text;
+    openButton.hidden = !reply.canOpen;
+    closeButton.hidden = reply.canOpen;
+    form.hidden = true;
+    done.hidden = false;
+    (reply.canOpen ? openButton : closeButton).focus();
+    closeSoon();
+  };
+
   const submit = async (only: boolean) => {
-    // The keys still work while the buttons do not, and a held key repeats.
-    if (text.readOnly || buttons[0]?.disabled) return;
-    for (const button of buttons) button.disabled = true;
-    message.textContent = '';
+    if (phase !== 'writing') return;
+    phase = 'saving';
+    setBusy(true);
+    say('');
     const reply = await save({ text: text.value, linkOnly: only }).catch(
-      (): CaptureReply => ({
-        ok: false,
-        message: 'This could not be kept. Your text is still here.',
-      }),
+      (): CaptureReply => ({ state: 'refused', message: NOT_KEPT }),
     );
-    if (reply.ok) {
-      message.className = 'done';
-      message.textContent = 'Kept. It will be saved when you’re back online.';
-      text.readOnly = true;
-      setOwnText(false);
+    setBusy(false);
+    if (reply.state === 'saved') {
+      show(reply);
       return;
     }
-    message.textContent = reply.message;
-    for (const button of buttons) button.disabled = false;
+    phase = 'writing';
+    say(reply.message, 'bad');
     text.focus();
   };
+
+  onShow((shown) => {
+    if (shown.type === 'theme') {
+      document.documentElement.classList.toggle('dark', shown.dark);
+    } else if (shown.type === 'connection') {
+      const before = message.dataset.connection ?? '';
+      message.dataset.connection = shown.line;
+      if (message.textContent === before) say('');
+    } else if (shown.type === 'notice') {
+      if (phase !== 'writing') return;
+      say(shown.text, 'note');
+      text.focus();
+    } else if (phase !== 'saving' && !hasOwnText) {
+      stay();
+      phase = 'writing';
+      done.hidden = true;
+      form.hidden = false;
+      text.defaultValue = shown.start.text;
+      text.value = shown.start.text;
+      say(shown.start.notice ?? '', 'note');
+      describe();
+      selectAll();
+      setOwnText(false);
+    }
+  });
 
   form.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -243,8 +377,18 @@ export function connectCaptureForm({
   });
   linkOnly.addEventListener('click', () => void submit(true));
   text.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return;
+    // Enter also confirms a word in an input method editor; that one is not for the form.
+    if (event.key !== 'Enter' || event.isComposing) return;
+    const isSave = event.ctrlKey || event.metaKey;
+    if (!isSave && (event.shiftKey || loneLink(text.value) === undefined)) {
+      return;
+    }
     event.preventDefault();
-    void submit(false);
+    if (!event.repeat) void submit(false);
   });
+  openButton.addEventListener('click', (event) => {
+    // No detail: it was a key.
+    if (event.detail !== 0 || !isResting()) finish('open');
+  });
+  closeButton.addEventListener('click', () => finish('close'));
 }

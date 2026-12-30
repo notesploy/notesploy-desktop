@@ -11,6 +11,10 @@ export const START_BROWSER_SIGN_IN_CHANNEL = 'notesploy:start-browser-sign-in';
 export const CANCEL_BROWSER_SIGN_IN_CHANNEL =
   'notesploy:cancel-browser-sign-in';
 
+// To the pages: the browser has done its part.
+export const SIGN_IN_PROGRESS_CHANNEL = 'notesploy:sign-in-progress';
+export type SignInProgress = 'signing-in';
+
 export interface BrowserSignInEventLike {
   senderFrame: { url: string; parent: unknown } | null;
 }

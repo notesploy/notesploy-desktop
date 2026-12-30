@@ -42,12 +42,15 @@ describe('parseDeepLink', () => {
   it.each([
     '/threads/abc123',
     '/library',
-    '/spaces/work',
     '/share',
     '/settings',
     '/bookmarks',
-    '/rediscover',
-    '/search',
+    '/guides',
+    '/guides/abc123',
+    '/ask',
+    '/ask/abc123',
+    '/flashcards',
+    '/follows',
     '/',
   ])('opens the in-app path %s', (appPath) => {
     const raw = `notesploy-desktop://open?path=${encodeURIComponent(appPath)}`;
@@ -89,11 +92,17 @@ describe('parseDeepLink', () => {
     expect(params.has('evil')).toBe(false);
   });
 
-  it('keeps only q on /search', () => {
-    const link = parseDeepLink(
-      `notesploy-desktop://open?path=${encodeURIComponent('/search?q=tea&page=2')}`,
-    );
-    expect(link).toEqual({ type: 'open', path: '/search?q=tea' });
+  it('comes back to the plan after a payment in the browser', () => {
+    expect(
+      parseDeepLink(
+        'notesploy-desktop://open?path=%2Fsettings%3Fsection%3Dplan%26upgraded%3D1',
+      ),
+    ).toEqual({ type: 'open', path: '/settings?section=plan&upgraded=1' });
+    expect(
+      parseDeepLink(
+        'notesploy-desktop://open?path=%2Fsettings%3Fsection%3Dplan%26token%3Dx',
+      ),
+    ).toEqual({ type: 'open', path: '/settings?section=plan' });
   });
 
   it('re-encodes kept share values so a slash or hash cannot change the path', () => {
@@ -113,6 +122,11 @@ describe('parseDeepLink', () => {
     '/admin',
     '/threadsx',
     '/libraryx',
+    '/asking',
+    // Pages the web app no longer has.
+    '/spaces/work',
+    '/rediscover',
+    '/search?q=tea',
     '/threads',
     '/oauth/consent',
     '/api/notes',

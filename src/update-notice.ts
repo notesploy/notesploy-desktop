@@ -56,28 +56,59 @@ function compare(a: Version, b: Version): number {
 
 export interface NewVersion {
   version: string;
-  /** Its page on GitHub. Built here, so an answer from the network never chooses what is opened. */
+  /** Built here, so an answer from the network never chooses what is opened. */
   url: string;
+  /** The address is the file for this computer, not the page that lists all of them. */
+  isFile: boolean;
+}
+
+export interface NewestVersion extends NewVersion {
+  /** The auto-updater takes care of it (updater.ts). */
+  installsItself: boolean;
+}
+
+/** The installer for this computer, as forge.config.mts names it. Undefined where there are several. */
+function installerName(
+  version: string,
+  platform: NodeJS.Platform,
+  arch: string | undefined,
+): string | undefined {
+  if (platform === 'win32') return 'Notesploy-Setup.exe';
+  return platform === 'darwin' && arch !== undefined
+    ? `Notesploy-${version}-${arch}.dmg`
+    : undefined;
+}
+
+function hasFile(assets: unknown, name: string): boolean {
+  return (
+    Array.isArray(assets) &&
+    assets.some(
+      (asset: { name?: unknown; state?: unknown } | null) =>
+        asset?.name === name && asset.state === 'uploaded',
+    )
+  );
 }
 
 /**
- * The newest release that the user has to install by hand, if there is one. `releases` is what
- * GitHub answered. Someone on a finished version is not offered an alpha.
+ * The newest release after the version that runs, if there is one. `releases` is what GitHub
+ * answered. Someone on a finished version is not offered an alpha.
  */
-export function findNewVersion(
+export function findNewestVersion(
   releases: unknown,
   currentVersion: string,
   platform: NodeJS.Platform,
-): NewVersion | undefined {
+  arch?: string,
+): NewestVersion | undefined {
   const current = parseVersion(currentVersion);
   if (!current || !Array.isArray(releases)) return undefined;
   let newest = current;
-  let tag: string | undefined;
+  let found: { tag: string; assets: unknown; isFinished: boolean } | undefined;
   for (const release of releases) {
-    const { tag_name, draft, prerelease } = (release ?? {}) as {
+    const { tag_name, draft, prerelease, assets } = (release ?? {}) as {
       tag_name?: unknown;
       draft?: unknown;
       prerelease?: unknown;
+      assets?: unknown;
     };
     if (typeof tag_name !== 'string' || draft !== false) continue;
     const version = parseVersion(tag_name);
@@ -85,63 +116,85 @@ export function findNewVersion(
     const isFinished = prerelease === false && version.labels.length === 0;
     if (!isFinished && current.labels.length === 0) continue;
     newest = version;
-    // macOS installs updates by itself only once the app is signed (RELEASE.md).
-    tag = isFinished && platform === 'win32' ? undefined : tag_name;
+    found = { tag: tag_name, assets, isFinished };
   }
-  return tag === undefined
-    ? undefined
-    : {
-        version: tag.replace(/^v/i, ''),
-        url: `https://github.com/${UPDATE_REPO}/releases/tag/${tag}`,
-      };
+  if (!found) return undefined;
+  const { tag, assets, isFinished } = found;
+  const version = tag.replace(/^v/i, '');
+  const file = installerName(version, platform, arch);
+  const isFile = file !== undefined && hasFile(assets, file);
+  const base = `https://github.com/${UPDATE_REPO}/releases`;
+  return {
+    version,
+    url: isFile ? `${base}/download/${tag}/${file}` : `${base}/tag/${tag}`,
+    isFile,
+    // macOS installs updates by itself only once the app is signed (RELEASE.md).
+    installsItself: isFinished && platform === 'win32',
+  };
 }
 
 export interface UpdateNoticeOptions {
   isPackaged: boolean;
   isStoreInstall: boolean;
   platform: NodeJS.Platform;
+  /** Which of the macOS files is the right one. */
+  arch?: string;
   currentVersion: string;
   /** GitHub's list of releases, as parsed JSON. Rejects when there is no answer. */
   readReleases(): Promise<unknown>;
   /** The version the user was last told about, also before a restart. */
   lastAnnounced(): string | undefined;
   setAnnounced(version: string): void;
-  /** Undefined when the version is no longer offered. `isNews` is true once for each version. */
+  /**
+   * Undefined when the version is no longer offered. `isNews` is true once for each version, and
+   * not when the user has just asked.
+   */
   onChange(found: NewVersion | undefined, isNews: boolean): void;
   setTimeout(callback: () => void, ms: number): unknown;
 }
 
-/** Starts the checks. Returns false for installs that need none. */
-export function startUpdateNotice(options: UpdateNoticeOptions): boolean {
-  // The Microsoft Store updates its own installs.
-  if (!options.isPackaged || options.isStoreInstall) return false;
+export interface UpdateNotice {
+  /** Starts the checks. Returns false for installs that need none. */
+  start(): boolean;
+  /** Looks now, because the user asked. Rejects when there is no answer. */
+  checkNow(): Promise<NewestVersion | undefined>;
+}
+
+export function createUpdateNotice(options: UpdateNoticeOptions): UpdateNotice {
   let found: NewVersion | undefined;
 
-  async function check(): Promise<void> {
-    let releases: unknown;
-    try {
-      releases = await options.readReleases();
-    } catch {
-      // No connection, or GitHub is busy. The next check is soon enough.
-      return;
-    }
-    const newest = findNewVersion(
-      releases,
+  async function look(isAsked: boolean): Promise<NewestVersion | undefined> {
+    const newest = findNewestVersion(
+      await options.readReleases(),
       options.currentVersion,
       options.platform,
+      options.arch,
     );
-    if (newest?.version === found?.version) return;
-    found = newest;
-    const isNews =
-      newest !== undefined && newest.version !== options.lastAnnounced();
-    if (isNews) options.setAnnounced(newest.version);
-    options.onChange(newest, isNews);
+    const offered = newest?.installsItself ? undefined : newest;
+    if (offered?.version === found?.version) return newest;
+    found = offered;
+    const isUnknown =
+      offered !== undefined && offered.version !== options.lastAnnounced();
+    if (isUnknown) options.setAnnounced(offered.version);
+    options.onChange(offered, isUnknown && !isAsked);
+    return newest;
   }
 
   const checkIn = (ms: number) =>
     options.setTimeout(() => {
-      void check().finally(() => checkIn(CHECK_EVERY_MS));
+      void look(false)
+        // No connection, or GitHub is busy. The next check is soon enough.
+        .catch(() => {})
+        .finally(() => checkIn(CHECK_EVERY_MS));
     }, ms);
-  checkIn(FIRST_CHECK_MS);
-  return true;
+
+  return {
+    start() {
+      // The Microsoft Store updates its own installs.
+      if (!options.isPackaged || options.isStoreInstall) return false;
+      checkIn(FIRST_CHECK_MS);
+      return true;
+    },
+    checkNow: () => look(true),
+  };
 }
