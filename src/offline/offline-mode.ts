@@ -82,8 +82,13 @@ export interface OfflineStatus {
   networkUp?: boolean;
   /** An update of the copy that the user asked for is running. */
   updating?: boolean;
-  /** When the next try is, if everything that waits has been put off. */
+  /**
+   * When the next try is: while offline, the next time Notesploy is asked. Otherwise set if
+   * everything that waits has been put off.
+   */
   nextTryAt?: number;
+  /** Set for a moment, when the last change that was waiting has reached the server. */
+  allSent?: boolean;
 }
 
 export interface OfflineModeOptions {
@@ -140,6 +145,9 @@ const NOTE_REFRESH_AGAIN_MS = 15_000;
 const CLOCKS_DIFFER_MS = 10 * 60_000;
 const SYNC_AFTER_CHANGE_MS = 20_000;
 const SYNC_AFTER_SETTINGS_MS = 1_000;
+// The page hears about the network before the system tells the main process. Its word counts for
+// this long, and no longer: a page that is closed does not hear anything any more.
+const TRUST_PAGE_MS = 5_000;
 // Until the app can open without a connection, a run that failed is not left for long.
 const SYNC_UNTIL_USABLE_MS = 60_000;
 
@@ -194,6 +202,12 @@ export function createOfflineMode(options: OfflineModeOptions) {
   let holdTimer: NodeJS.Timeout | undefined;
   let checkTimer: NodeJS.Timeout | undefined;
   let lastStatus = '';
+  let networkUpInPage: boolean | undefined;
+  let networkTimer: NodeJS.Timeout | undefined;
+  // Items that leave the outbox at this moment because the server has them.
+  let delivering = 0;
+
+  const isNetworkUp = () => networkUpInPage ?? options.isNetworkUp();
 
   const direct = { bypassCustomProtocolHandlers: true } as const;
 
@@ -234,6 +248,10 @@ export function createOfflineMode(options: OfflineModeOptions) {
     });
     return { status: response.status, body: await response.text() };
   }
+
+  /** Signed in or not. A page from somewhere else, such as a hotel's sign-in page, is not JSON. */
+  const isOwnAnswer = (code: number, body: string) =>
+    code === 200 && (body === 'null' || body.startsWith('{'));
 
   const account = createAccount({
     cookieName: options.cookieName,
@@ -318,8 +336,17 @@ export function createOfflineMode(options: OfflineModeOptions) {
     },
   });
 
+  async function deliver(leaving: () => Promise<void>): Promise<void> {
+    delivering++;
+    await leaving().finally(() => delivering--);
+  }
+
   const sender = createSender({
-    outbox,
+    outbox: {
+      ...outbox,
+      remove: (id) => deliver(() => outbox.remove(id)),
+      noteSaved: (...saved) => deliver(() => outbox.noteSaved(...saved)),
+    },
     request,
     noteSaved: sync.noteSaved,
     hash,
@@ -328,10 +355,9 @@ export function createOfflineMode(options: OfflineModeOptions) {
 
   const connection = createConnection({
     async probe(limitMs, signal) {
-      // Any real answer from Notesploy counts, signed in or not. A page from somewhere else, such
-      // as a hotel's sign-in page, is not JSON.
+      // Any real answer from Notesploy counts.
       const { status, body } = await getSession('', limitMs, signal);
-      return status === 200 && (body === 'null' || body.startsWith('{'));
+      return isOwnAnswer(status, body);
     },
     onChange(online) {
       log(online ? 'Notesploy can be reached again.' : 'Working offline.');
@@ -341,6 +367,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
       void sendNotes();
       options.onReachable();
     },
+    onRetryPlanned: () => reportStatus(),
     setTimeout: (callback, ms) => setTimeout(callback, ms),
     clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
     random: Math.random,
@@ -384,6 +411,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
     network,
     mayStillBeOnline: () =>
       !connection.isConfirmedOffline() && options.isNetworkUp(),
+    isNetworkUp,
     async unreachable() {
       await connection.check();
       if (connection.isOnline()) await new Promise(() => {});
@@ -447,10 +475,19 @@ export function createOfflineMode(options: OfflineModeOptions) {
   function status(): OfflineStatus {
     const all = items();
     const waiting = all.filter((item) => item.state === 'waiting').length;
+    const isOffline = mode === 'offline';
     return {
-      offline: mode === 'offline',
+      offline: isOffline,
       waiting,
       attention: all.length - waiting,
+      ...(isOffline && {
+        networkUp: isNetworkUp(),
+        nextTryAt: connection.nextTryAt(),
+      }),
+      ...(delivering > 0 &&
+        !isOffline &&
+        reader !== undefined &&
+        all.length === 0 && { allSent: true }),
     };
   }
 
@@ -811,6 +848,32 @@ export function createOfflineMode(options: OfflineModeOptions) {
       connection.lost();
     },
 
+    /** The page has heard from the system whether there is a network. */
+    networkChanged(up: boolean): void {
+      networkUpInPage = up;
+      clearTimeout(networkTimer);
+      networkTimer = setTimeout(() => {
+        networkUpInPage = undefined;
+        reportStatus();
+      }, TRUST_PAGE_MS);
+      if (up) void connection.hint();
+      else connection.lost();
+      reportStatus();
+    },
+
+    /** Asks Notesploy once whether it is there. 'server' is an error of its own. */
+    async reach(): Promise<'yes' | 'server' | 'no'> {
+      const { status: code, body } = await getSession('', PATIENT_PROBE_MS);
+      if (isOwnAnswer(code, body)) return 'yes';
+      return code >= 500 ? 'server' : 'no';
+    },
+
+    /** A note's page data as it is kept here, for a page that has waited long enough. */
+    async storedNote(address: string): Promise<string | undefined> {
+      const url = URL.parse(address, appOrigin);
+      return url?.origin === appOrigin ? respond.storedNote(url) : undefined;
+    },
+
     /**
      * A request from the page failed. Resolves to whether it can be asked again, because the copy
      * answers now. In doubt, Notesploy is asked first: it may be the fault of that one page.
@@ -987,6 +1050,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
       clearTimeout(sendTimer);
       clearTimeout(checkTimer);
       clearTimeout(holdTimer);
+      clearTimeout(networkTimer);
       for (const timer of noteTimers.values()) clearTimeout(timer);
       await copy.save();
     },

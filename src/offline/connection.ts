@@ -6,6 +6,8 @@ export interface ConnectionDeps {
   /** Resolves true when Notesploy itself answered in time. */
   probe(limitMs: number, signal: AbortSignal): Promise<boolean>;
   onChange(online: boolean): void;
+  /** Still no answer. When the next try is, nextTryAt() says. */
+  onRetryPlanned?(): void;
   setTimeout(callback: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
   random(): number;
@@ -31,6 +33,7 @@ export function createConnection(deps: ConnectionDeps) {
   let attempt = 0;
   let onlineSince = -Infinity;
   let timer: unknown;
+  let nextTryAt: number | undefined;
   let probing: { stop(): void; done: Promise<void> } | undefined;
   let doubting: Promise<void> | undefined;
   let stopped = false;
@@ -50,6 +53,7 @@ export function createConnection(deps: ConnectionDeps) {
   function stopTimer() {
     if (timer !== undefined) deps.clearTimeout(timer);
     timer = undefined;
+    nextTryAt = undefined;
   }
 
   function schedule() {
@@ -60,8 +64,11 @@ export function createConnection(deps: ConnectionDeps) {
     const delay = base * (0.8 + deps.random() * 0.4);
     timer = deps.setTimeout(() => {
       timer = undefined;
+      nextTryAt = undefined;
       void check();
     }, delay);
+    nextTryAt = deps.now() + delay;
+    deps.onRetryPlanned?.();
   }
 
   function probe() {
@@ -115,6 +122,8 @@ export function createConnection(deps: ConnectionDeps) {
   return {
     isOnline: () => online,
     isConfirmedOffline: () => !online && confirmed,
+    /** Undefined while online, and while a try is going on. */
+    nextTryAt: () => (online || probing ? undefined : nextTryAt),
     check,
     lost,
 

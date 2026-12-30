@@ -835,7 +835,7 @@ describe('losing the connection', () => {
     expect(await app.page.type('Oolong, no sugar')).toMatchObject({ ok: true });
     await app.page.load();
     expect(app.page.text).toBe('Oolong, no sugar');
-    expect(app.statuses.at(-1)).toEqual({
+    expect(app.statuses.at(-1)).toMatchObject({
       offline: true,
       waiting: 1,
       attention: 0,
@@ -1439,6 +1439,115 @@ describe('a request that gets no useful answer', () => {
     world.server.up = false;
     expect(await app.offline.requestFailed(true)).toBe(true);
     expect(app.offline.status().offline).toBe(true);
+  });
+});
+
+describe('what is said about the connection', () => {
+  it('tells a missing network from a missing answer', async () => {
+    const app = await world.ready();
+    await app.goOffline();
+    // The system sees a network, so it must be Notesploy, or something on the way.
+    expect(app.offline.status().networkUp).toBe(true);
+    // The page hears first that the network is gone.
+    app.offline.networkChanged(false);
+    expect(app.statuses.at(-1)).toMatchObject({ networkUp: false });
+    // By now the system says so too.
+    world.isNetworkUp = false;
+    await pass(10 * SECOND);
+    expect(app.offline.status().networkUp).toBe(false);
+    world.isNetworkUp = true;
+    app.offline.networkChanged(true);
+    expect(app.statuses.at(-1)).toMatchObject({ networkUp: true });
+  });
+
+  it('does not take the word of the page for ever', async () => {
+    const app = await world.ready();
+    world.server.up = false;
+    app.offline.networkChanged(false);
+    expect(app.offline.status()).toMatchObject({
+      offline: true,
+      networkUp: false,
+    });
+    // Closed before the network came back, it never said so.
+    await pass(6 * SECOND);
+    expect(app.statuses.at(-1)).toMatchObject({ networkUp: true });
+  });
+
+  it('comes back when the page hears of a network', async () => {
+    const app = await world.ready();
+    app.offline.networkChanged(false);
+    await settle();
+    app.offline.networkChanged(true);
+    await settle();
+    expect(app.offline.status().offline).toBe(false);
+    expect(app.offline.status()).not.toHaveProperty('networkUp');
+  });
+
+  it('says when Notesploy is asked again', async () => {
+    const app = await world.ready();
+    await app.goOffline();
+    const { nextTryAt } = app.statuses.at(-1)!;
+    expect(nextTryAt).toBeGreaterThan(Date.now());
+    await pass(nextTryAt! - Date.now());
+    expect(app.statuses.at(-1)!.nextTryAt).toBeGreaterThan(nextTryAt!);
+    await app.goOnline();
+    expect(app.offline.status().nextTryAt).toBeUndefined();
+  });
+
+  it('says once that everything has been sent', async () => {
+    const app = await world.ready();
+    await app.goOffline();
+    await app.page.type('Oolong');
+    app.statuses.length = 0;
+    await app.goOnline();
+    await pass(5 * SECOND);
+    const said = app.statuses.filter(({ allSent }) => allSent);
+    expect(said).toEqual([
+      { offline: false, waiting: 0, attention: 0, allSent: true },
+    ]);
+    expect(app.offline.status()).not.toHaveProperty('allSent');
+  });
+
+  it('does not say so of changes that are only out of sight', async () => {
+    const app = await world.ready();
+    await app.goOffline();
+    await app.page.type('Oolong');
+    app.statuses.length = 0;
+    world.signOut();
+    await pass(MINUTE);
+    expect(app.offline.status().waiting).toBe(0);
+    expect(world.unsent()).toHaveLength(1);
+    expect(app.statuses.some(({ allSent }) => allSent)).toBe(false);
+  });
+});
+
+describe('the offline screen and slow notes', () => {
+  it('can ask whether Notesploy is there', async () => {
+    const app = await world.ready();
+    expect(await app.offline.reach()).toBe('yes');
+    refuse(SESSION, 1, unavailable);
+    expect(await app.offline.reach()).toBe('server');
+    // The sign-in page of a hotel.
+    refuse(SESSION, 1, () => new Response('<h1>Welcome</h1>'));
+    expect(await app.offline.reach()).toBe('no');
+    world.server.up = false;
+    await expect(app.offline.reach()).rejects.toThrow('Failed to fetch');
+    // Only a question: nothing has changed for the page.
+    expect(app.offline.status().offline).toBe(false);
+  });
+
+  it('get a note from the copy while the server is still silent', async () => {
+    const app = await world.ready();
+    const page = await app.offline.storedNote(NOTE_DATA);
+    const { thread } = decode(page!)['routes/library.thread'].data;
+    expect(thread.notes[0].text).toBe('Green tea');
+    expect(await app.offline.storedNote('/library.data')).toBeUndefined();
+    expect(
+      await app.offline.storedNote(`https://example.com${NOTE_DATA}`),
+    ).toBeUndefined();
+    expect(await app.offline.storedNote('http://[')).toBeUndefined();
+    expect(world.server.log).toEqual([]);
+    expect(app.offline.isAnswering()).toBe(false);
   });
 });
 

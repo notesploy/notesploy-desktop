@@ -136,6 +136,15 @@ describe('trayTooltip', () => {
   ])('with offline %s and %i waiting is %s', (offline, waiting, expected) => {
     expect(trayTooltip({ offline, waiting })).toBe(expected);
   });
+
+  it('does not call the user offline when there is a network', () => {
+    expect(trayTooltip({ offline: true, networkUp: true, waiting: 2 })).toBe(
+      'Notesploy (can’t connect, 2 changes waiting)',
+    );
+    expect(trayTooltip({ offline: true, networkUp: false, waiting: 0 })).toBe(
+      'Notesploy (offline)',
+    );
+  });
 });
 
 function fakeImage(): NativeImageLike & {

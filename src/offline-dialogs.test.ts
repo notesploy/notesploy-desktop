@@ -114,6 +114,19 @@ describe('the offline copy dialog', () => {
     expect(boxes[1].message).toContain('could not be fully updated');
   });
 
+  it('does not blame the network when Notesploy does not answer', async () => {
+    const { dialogs, boxes } = setup([], [], {
+      status: () => ({
+        offline: true,
+        networkUp: true,
+        waiting: 0,
+        attention: 0,
+      }),
+    });
+    await dialogs.needsConnection();
+    expect(boxes[0].message).toMatch(/^Can’t reach Notesploy/);
+  });
+
   it('lets other dialogs open while it updates, and then says so', async () => {
     let finish = (_done: boolean) => {};
     const { dialogs, boxes, offline } = setup(['Update now'], [], {

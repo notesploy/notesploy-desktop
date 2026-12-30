@@ -1,6 +1,6 @@
 import type { OfflineMode } from './offline/offline-mode';
 import type { NoteEdit, OutboxItem } from './offline/outbox';
-import { OFFLINE_MESSAGE } from './offline/responder';
+import { messageFor, OFFLINE_MESSAGE } from './offline/responder';
 import { NOTE_GONE } from './offline/sender';
 
 // The two native dialogs of the offline copy: what is kept on this computer, and changes that
@@ -285,6 +285,7 @@ export function createOfflineDialogs(deps: OfflineDialogDeps) {
     /** Opens the changes that need a decision, or the general dialog when there are none. */
     review: () => show(offline.status().attention > 0 ? review : showCopy),
     /** The page asked for something that needs a connection. */
-    needsConnection: () => once(() => tell(OFFLINE_MESSAGE)),
+    needsConnection: () =>
+      once(() => tell(messageFor(OFFLINE_MESSAGE, offline.status().networkUp))),
   };
 }

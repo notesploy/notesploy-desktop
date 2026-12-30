@@ -77,14 +77,20 @@ export function buildTrayMenuTemplate(
 
 export interface TrayStatus {
   offline: boolean;
+  // The computer has a network, so it is Notesploy that does not answer.
+  networkUp?: boolean;
   // Changes made on this computer that have not reached the server yet.
   waiting: number;
 }
 
 // Tooltip for the tray icon, for example 'Notesploy (offline, 2 changes waiting)'.
-export function trayTooltip({ offline, waiting }: TrayStatus): string {
+export function trayTooltip({
+  offline,
+  networkUp,
+  waiting,
+}: TrayStatus): string {
   const parts: string[] = [];
-  if (offline) parts.push('offline');
+  if (offline) parts.push(networkUp ? 'can’t connect' : 'offline');
   if (waiting > 0) {
     parts.push(`${waiting} ${waiting === 1 ? 'change' : 'changes'} waiting`);
   }
