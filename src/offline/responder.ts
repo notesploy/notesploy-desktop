@@ -85,7 +85,8 @@ export const TRIED_HEADER = 'x-notesploy-tried';
 export const KEPT_HEADER = 'x-notesploy-kept';
 
 const CAPTURE_KEY = /^[\x21-\x7e]{1,200}$/;
-const NOTE_LIMIT = 50_000;
+/** The longest text a note can have on the server. */
+export const NOTE_LIMIT = 50_000;
 
 // Data the visible page loads beside its own. A failure here would replace the whole page with an
 // error, so when the copy has none, the page is told there is nothing to show.

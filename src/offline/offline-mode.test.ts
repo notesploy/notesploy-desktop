@@ -191,7 +191,11 @@ function fakeServer() {
       if (user !== 'anna') return new Response('', { status: 404 });
       return new Response(
         encodeRouteData('routes/library.thread', {
-          thread: { id: THREAD, notes: [{ id: NOTE, ...server.note }] },
+          thread: {
+            id: THREAD,
+            title: 'Teas of the world',
+            notes: [{ id: NOTE, ...server.note }],
+          },
         }),
       );
     }
@@ -299,15 +303,18 @@ function createWorld() {
     }
   };
 
-  /** Everything on disk that has not been sent, whoever it belongs to. */
-  const unsent = (): OutboxItem[] =>
+  /** Everything in the outbox on disk, whoever it belongs to. */
+  const stored = (): OutboxItem[] =>
     JSON.parse(outboxDisk.files.get('items')?.toString() ?? '{"items":[]}')
       .items;
+  /** What of it has not been sent. */
+  const unsent = () => stored().filter(({ state }) => state !== 'kept');
 
   const world = {
     server,
     copyDisk,
     outboxDisk,
+    stored,
     unsent,
     leftBehind,
     isNetworkUp: true,
@@ -1136,7 +1143,7 @@ describe('reconnecting with edits', () => {
     const [mine] = app.offline.attention();
     expect(mine).toMatchObject({ text: 'Mine', otherText: 'Theirs' });
 
-    expect(await app.offline.useMine(mine.id)).toBe(true);
+    expect(await app.offline.useMine(mine.id)).toBe('done');
     expect(world.server.note.text).toBe('Mine');
     expect(app.page.text).toBe('Mine');
     await expectAllDone(app);
@@ -1237,7 +1244,7 @@ describe('an editor that stays open', () => {
       { text, otherText: 'Theirs' },
     ]);
     const [{ id }] = app.offline.attention();
-    expect(await app.offline.keepOther(id)).toBe(true);
+    expect(await app.offline.keepOther(id)).toBe('done');
     expect(world.server.note.text).toBe('Theirs');
     await expectAllDone(app);
   });
@@ -1416,6 +1423,82 @@ describe('an editor that stays open', () => {
   }, 60_000);
 });
 
+describe('a decision between two versions', () => {
+  const inConflict = async (mine = 'Mine') => {
+    const app = await world.ready();
+    await app.goOffline();
+    await app.page.type(mine);
+    world.server.change('Theirs');
+    await app.goOnline();
+    const [item] = app.offline.attention();
+    return { app, item };
+  };
+
+  it('knows the title of the note from the copy', async () => {
+    const { app, item } = await inConflict();
+    expect(item).not.toHaveProperty('title', expect.anything());
+    expect(await app.offline.titleOf(item)).toBe('Teas of the world');
+  });
+
+  it('can keep both, and the page shows them', async () => {
+    const { app, item } = await inConflict();
+    expect(await app.offline.keepBoth(item.id)).toBe('done');
+    expect(app.page.text).toBe('Theirs\n\n---\n\nMine');
+    expect(world.server.note.text).toBe(app.page.text);
+    await expectAllDone(app);
+  });
+
+  it('keeps the version that was given up for its owner, without counting it', async () => {
+    const { app, item } = await inConflict();
+    expect(await app.offline.keepOther(item.id)).toBe('done');
+    expect(app.offline.status()).toMatchObject({ waiting: 0, attention: 0 });
+    expect(app.offline.kept()).toMatchObject([{ text: 'Mine' }]);
+    await app.offline.close();
+    const next = await world.launch();
+    expect(next.offline.kept()).toMatchObject([{ text: 'Mine' }]);
+    world.signIn('ben-1');
+    expect(next.offline.kept()).toEqual([]);
+    await pass(MINUTE);
+    expect(next.offline.kept()).toEqual([]);
+  });
+
+  it('is answered at once without a connection, and nothing changes', async () => {
+    const { app, item } = await inConflict();
+    await app.goOffline();
+    world.server.log.length = 0;
+    for (const choice of ['useMine', 'keepOther', 'keepBoth'] as const) {
+      expect(await app.offline[choice](item.id)).toBe('unreachable');
+    }
+    expect(world.server.log).toEqual([]);
+    expect(app.offline.attention()).toHaveLength(1);
+  });
+
+  it('finds out that the connection is gone', async () => {
+    const { app, item } = await inConflict();
+    world.server.up = false;
+    expect(await app.offline.useMine(item.id)).toBe('unreachable');
+    expect(app.offline.status().offline).toBe(true);
+  });
+
+  it('asks for a sign-in when the session has ended', async () => {
+    const { app, item } = await inConflict();
+    world.server.sessions.delete('anna-1');
+    expect(await app.offline.useMine(item.id)).toBe('sign-in');
+    expect(world.unsent()).toMatchObject([
+      { text: 'Mine', otherText: 'Theirs', state: 'conflict' },
+    ]);
+  });
+
+  it('does not wait for a page that takes its time', async () => {
+    const { app, item } = await inConflict();
+    app.refreshPages.mockImplementationOnce(() => new Promise(() => {}));
+    const decided = vi.fn();
+    void app.offline.useMine(item.id).then(decided);
+    await pass(2 * SECOND);
+    expect(decided).toHaveBeenCalledWith('done');
+  });
+});
+
 describe('a request that gets no useful answer', () => {
   it('is met by the shell the second time, although Notesploy answers again', async () => {
     const app = await world.ready();
@@ -1484,6 +1567,53 @@ describe('a server that fails while changes are sent', () => {
     await settle();
     expect(world.server.note.text).toBe('Oolong');
     await expectAllDone(app);
+  });
+
+  it('says when it tries again, and tries at once when asked to', async () => {
+    const app = await world.ready();
+    await app.goOffline();
+    await app.page.type('Oolong');
+    refuse(READER, 4, unavailable);
+    await app.goOnline();
+    await pass(4 * MINUTE);
+    const { nextTryAt = 0 } = app.offline.status();
+    expect(nextTryAt - Date.now()).toBeGreaterThan(2 * MINUTE);
+    expect(app.statuses.at(-1)).toMatchObject({ waiting: 1, nextTryAt });
+
+    expect(await app.offline.tryNow(MINUTE)).toBe(false);
+    // The waits start over.
+    const next = app.offline.status().nextTryAt ?? 0;
+    expect(next - Date.now()).toBe(MINUTE);
+    expect(await app.offline.tryNow(MINUTE)).toBe(true);
+    expect(world.server.note.text).toBe('Oolong');
+    await expectAllDone(app);
+  });
+
+  it('says so as well when not even the sign-in can be checked', async () => {
+    const app = await world.ready();
+    refuse(SESSION, 2, unavailable);
+    await app.captureLink();
+    await settle();
+    expect(app.offline.status().nextTryAt).toBe(Date.now() - 1 + MINUTE);
+    await pass(3 * MINUTE);
+    expect(world.server.captures).toHaveLength(1);
+    await expectAllDone(app);
+  });
+
+  it('says that it is sending while it is', async () => {
+    const app = await world.ready();
+    refuse(SAVE, 1, unavailable);
+    await app.captureLink();
+    await settle();
+    expect(app.offline.status().nextTryAt).toBeDefined();
+    const held = hold(SAVE);
+    await pass(MINUTE);
+    await held.arrived;
+    expect(app.statuses.at(-1)).toMatchObject({ waiting: 1 });
+    expect(app.statuses.at(-1)?.nextTryAt).toBeUndefined();
+    held.release();
+    await settle();
+    expect(app.offline.status().waiting).toBe(0);
   });
 
   it('does not read a note again after every second of typing', async () => {
@@ -1658,6 +1788,112 @@ describe('changes that wait when the app is already online', () => {
     app.offline.opened();
     await pass(HOUR);
     expect(world.server.captures).toHaveLength(1);
+  });
+});
+
+describe('a link that the month has no room for', () => {
+  const outOfNotes = () =>
+    json({ error: { code: 'USAGE_LIMIT_EXCEEDED' } }, 429);
+
+  it('can still be saved as a bookmark', async () => {
+    const app = await world.ready();
+    refuse(SAVE, Infinity, outOfNotes);
+    await app.captureLink();
+    await settle();
+    const [item] = app.offline.attention();
+    let bookmark: string | undefined;
+    world.server.before = async (label) => {
+      if (label !== 'POST /api/threads/bookmarks') return;
+      bookmark = label;
+      return json({ threadId: 'x' }, 201);
+    };
+    await app.offline.saveAsBookmark(item.id);
+    await settle();
+    expect(bookmark).toBeDefined();
+    expect(app.offline.attention()).toEqual([]);
+    expect(world.stored()).toEqual([]);
+  });
+
+  it('loses no text that was saved with it', async () => {
+    const app = await world.ready();
+    refuse(SAVE, Infinity, outOfNotes);
+    await app.offline.capture({
+      mode: 'note',
+      body: { kind: 'highlight', pastedText: 'A passage', sourceUrl: LINK },
+    });
+    await settle();
+    await app.goOffline();
+    await app.offline.saveAsBookmark(app.offline.attention()[0].id);
+    expect(world.stored()).toMatchObject([
+      { state: 'kept', body: { pastedText: 'A passage' } },
+      { state: 'waiting', mode: 'bookmark', body: { sourceUrl: LINK } },
+    ]);
+  });
+});
+
+describe('changes that wait for a new sign-in', () => {
+  const withChange = async () => {
+    const app = await world.ready();
+    await app.goOffline();
+    await app.page.type('Oolong');
+    return app;
+  };
+
+  it('are counted when the session ran out, also after a restart', async () => {
+    const app = await withChange();
+    sleep(8 * DAY);
+    world.removeCookie('expired');
+    await app.goOnline();
+    expect(app.offline.status()).toEqual({
+      offline: false,
+      waiting: 0,
+      attention: 0,
+      signInToSend: 1,
+    });
+    await app.offline.close();
+    const next = await world.launch();
+    next.offline.openFromCopy();
+    next.offline.opened();
+    await pass(10 * SECOND);
+    expect(next.offline.status().signInToSend).toBe(1);
+
+    world.server.sessionEnds = Date.now() + 7 * DAY;
+    world.signIn('anna-2');
+    await pass(10 * SECOND);
+    expect(world.server.note.text).toBe('Oolong');
+    await expectAllDone(next);
+  });
+
+  it('are counted when the session was ended somewhere else', async () => {
+    const app = await withChange();
+    world.server.sessions.delete('anna-1');
+    await app.goOnline();
+    expect(app.offline.status().signInToSend).toBe(1);
+    await pass(MINUTE);
+    // The copy is gone by now, and the change is not.
+    expect(world.copyDisk.files.size).toBe(0);
+    expect(app.offline.status().signInToSend).toBe(1);
+  });
+
+  it('are not mentioned to anybody after a sign-out that was wanted', async () => {
+    const app = await withChange();
+    refuse(READER, Infinity, unavailable);
+    await app.goOnline();
+    app.offline.signingOut();
+    world.signOut();
+    await pass(MINUTE);
+    expect(app.offline.status().signInToSend).toBeUndefined();
+    expect(world.unsent()).toHaveLength(1);
+  });
+
+  it('are none of the business of the next account', async () => {
+    const app = await withChange();
+    world.server.sessions.delete('anna-1');
+    await app.goOnline();
+    world.signIn('ben-1');
+    await pass(MINUTE);
+    expect(app.offline.status().signInToSend).toBeUndefined();
+    expect(app.offline.status().waiting).toBe(0);
   });
 });
 
@@ -1887,6 +2123,26 @@ describe('signing in as someone else', () => {
 });
 
 describe('the copy', () => {
+  it('says that it is being updated only when the user asked for it', async () => {
+    const app = await world.ready();
+    await app.offline.syncNow();
+    expect(app.statuses.some(({ updating }) => updating)).toBe(false);
+    const update = app.offline.updateNow();
+    expect(app.offline.status().updating).toBe(true);
+    expect(await update).toBe(true);
+    expect(app.offline.status().updating).toBeUndefined();
+  });
+
+  it('cannot be updated without a connection, and says so soon', async () => {
+    const app = await world.ready();
+    await app.goOffline();
+    expect(await app.offline.updateNow()).toBe(false);
+    expect(await app.offline.reconnect(SECOND)).toBe(false);
+    expect(app.offline.status()).toMatchObject({ offline: true });
+    world.server.up = true;
+    expect(await app.offline.reconnect(SECOND)).toBe(true);
+  });
+
   it('can be turned off, which deletes it but no unsent change', async () => {
     const app = await world.ready();
     await app.goOffline();
