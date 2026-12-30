@@ -56,6 +56,10 @@ export interface BrowserSignInDeps {
   fetch(url: string, init: ExchangeRequestInit): Promise<ExchangeResponse>;
   setSessionCookie(cookie: SessionCookie): Promise<void>;
   loadApp(url: string): void;
+  /** The browser has done its part. The pages can say so while the code is exchanged. */
+  onAccepted(): void;
+  /** Whether the app shows the sign-in form now. */
+  isSignInPage(): boolean;
   log(message: string): void;
 }
 
@@ -107,11 +111,11 @@ export function sessionCookieFor(
 function parseSession(
   body: unknown,
   now: number,
-): { token: string; expiresAt: Date } {
+): { token: string; expiresAt: Date; created: boolean } {
   if (typeof body !== 'object' || body === null) {
     throw new TypeError('exchange body is not an object');
   }
-  const { sessionToken, expiresAt } = body as Record<string, unknown>;
+  const { sessionToken, expiresAt, created } = body as Record<string, unknown>;
   if (
     typeof sessionToken !== 'string' ||
     !SESSION_TOKEN_PATTERN.test(sessionToken)
@@ -125,18 +129,32 @@ function parseSession(
   if (!Number.isFinite(time) || time <= now) {
     throw new RangeError('exchange expiry is not in the future');
   }
-  return { token: sessionToken, expiresAt: new Date(time) };
+  return {
+    token: sessionToken,
+    expiresAt: new Date(time),
+    // Servers from before this field leave it out.
+    created: created === true,
+  };
 }
 
 export function createBrowserSignIn(deps: BrowserSignInDeps): BrowserSignIn {
   // Only one attempt exists at a time. A new start replaces it, and a code is consumed once.
   let pending: PendingAttempt | undefined;
+  // The attempt whose code is being exchanged. Cancelling it means that its answer is not used.
+  let exchanging: PendingAttempt | undefined;
+  // The browser can hand over the same link more than once.
+  let usedCode: string | undefined;
   const origin = deps.appOrigin;
   const secureOrigin = new URL(origin).protocol === 'https:';
   const retryUrl = new URL('/login?desktop_sign_in=retry', origin).href;
 
   function isExpired(attempt: PendingAttempt): boolean {
     return deps.now() >= attempt.expiresAt;
+  }
+
+  /** The app was quit meanwhile, or it took too long. Said only where someone waits for it. */
+  function startOver(): void {
+    if (deps.isSignInPage()) deps.loadApp(retryUrl);
   }
 
   return {
@@ -159,6 +177,7 @@ export function createBrowserSignIn(deps: BrowserSignInDeps): BrowserSignIn {
         expiresAt: deps.now() + BROWSER_SIGN_IN_TTL_MS,
       };
       pending = attempt;
+      exchanging = undefined;
 
       const url = new URL('/auth/native', origin);
       url.searchParams.set('provider', provider);
@@ -176,6 +195,7 @@ export function createBrowserSignIn(deps: BrowserSignInDeps): BrowserSignIn {
 
     cancel() {
       pending = undefined;
+      exchanging = undefined;
     },
 
     async handleAuthCode(code) {
@@ -184,15 +204,21 @@ export function createBrowserSignIn(deps: BrowserSignInDeps): BrowserSignIn {
       const attempt = pending;
       if (!attempt) {
         deps.log('Ignored a sign-in link that no sign-in was waiting for.');
+        if (code !== usedCode) startOver();
         return;
       }
       // Consumed before any await, so a second delivery of the same code is ignored.
       pending = undefined;
+      usedCode = code;
       if (isExpired(attempt)) {
         deps.log('Ignored a sign-in link that arrived after it expired.');
+        startOver();
         return;
       }
+      exchanging = attempt;
+      deps.onAccepted();
 
+      let created: boolean;
       try {
         // No Origin and no cookies: the API accepts this header-marked POST for the exchange only.
         const response = await deps.fetch(
@@ -212,9 +238,11 @@ export function createBrowserSignIn(deps: BrowserSignInDeps): BrowserSignIn {
           throw new ExchangeStatusError(response.status);
         }
         const session = parseSession(await response.json(), deps.now());
+        if (exchanging !== attempt) return;
         await deps.setSessionCookie(
           sessionCookieFor(origin, session.token, session.expiresAt),
         );
+        ({ created } = session);
       } catch (error) {
         // Only the error type or the HTTP status is logged: messages and values could carry the
         // code or token.
@@ -225,10 +253,14 @@ export function createBrowserSignIn(deps: BrowserSignInDeps): BrowserSignIn {
               ? error.name
               : 'unknown error';
         deps.log(`Desktop sign-in did not finish (${kind}).`);
+        if (exchanging !== attempt) return;
+        exchanging = undefined;
         deps.loadApp(retryUrl);
         return;
       }
-      deps.loadApp(new URL('/', origin).href);
+      exchanging = undefined;
+      // The web app takes a new account through the setup screens first.
+      deps.loadApp(new URL(created ? '/?new=1' : '/', origin).href);
     },
   };
 }

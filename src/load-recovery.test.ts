@@ -301,19 +301,17 @@ describe('attachLoadRecovery with a copy on this computer', () => {
     expect(loadedUrls(webContents)).toEqual([NOTE]);
   });
 
-  it('counts from the answer when the user was asked about leaving first', () => {
-    const { webContents, recovery, timers } = setupWithCopy();
+  it('says what is on its way, so that it can be asked for again', () => {
+    const { webContents, recovery } = setupWithCopy();
+    expect(recovery.loading()).toBeUndefined();
     recovery.load(NOTE);
-    recovery.restartTimers();
-    const [before, after] = recoveryTimers(timers);
-    before.callback();
-    expect(loadedUrls(webContents)).toEqual([NOTE]);
-    after.callback();
-    expect(loadedUrls(webContents)).toEqual([NOTE, NOTE]);
-    // The question can also come up when nothing is loading, as when the app quits.
-    webContents.emit('did-finish-load');
-    recovery.restartTimers();
-    expect(recoveryTimers(timers)).toHaveLength(3);
+    expect(recovery.loading()).toBe(NOTE);
+    // The page before it refused to be left.
+    webContents.emit('did-fail-load', {}, -3, '', NOTE, true);
+    expect(recovery.loading()).toBeUndefined();
+    recovery.load(NOTE);
+    webContents.emit('did-navigate', {}, NOTE, 200);
+    expect(recovery.loading()).toBeUndefined();
   });
 
   it('leaves a page alone that has begun to show', () => {

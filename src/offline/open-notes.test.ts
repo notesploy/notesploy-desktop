@@ -25,13 +25,19 @@ describe('keepOpenNotes', () => {
   });
 
   it.each([
-    ['nothing newer', open({ revision: 4 })],
+    ['nothing newer', open({ revision: 4, text: 'Theirs' })],
     ['an older page than the editor', open({ revision: 5 })],
     ['the text the editor began with', open({ text: 'Theirs' })],
     ['a text the page has sent itself', open({ own: ['hash of Theirs'] })],
     ['a note of another page', open({ noteId: 'n3' })],
   ])('leaves the page alone when it has %s', (_what, note) => {
     expect(keepOpenNotes(theirs, [note], hash)).toBeUndefined();
+  });
+
+  it('also holds back what another window has saved on this computer', () => {
+    // The server does not have it yet, so it comes with the revision the editor shows.
+    const kept = keepOpenNotes(theirs, [open({ revision: 4 })], hash) ?? '';
+    expect(findNote(kept, 'n1')).toEqual({ text: 'Mine', revision: 4 });
   });
 
   it('leaves alone what is no page data', () => {

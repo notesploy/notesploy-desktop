@@ -49,6 +49,7 @@ import {
 import {
   CANCEL_BROWSER_SIGN_IN_CHANNEL,
   createBrowserSignInIpc,
+  SIGN_IN_PROGRESS_CHANNEL,
   START_BROWSER_SIGN_IN_CHANNEL,
 } from './browser-sign-in-ipc';
 import { createBrowserSignIn, SESSION_COOKIE_NAME } from './browser-sign-in';
@@ -67,6 +68,7 @@ import { fetchPublicSource, SOURCE_USER_AGENT } from './fetch-source';
 import { createFetchSourceHandler } from './fetch-source-ipc';
 import { createFindBar, type FindBar } from './find-bar';
 import { createLastPage, isWorkspacePath } from './last-page';
+import { LEAVE_AGAIN_CHANNEL } from './leave-again';
 import { createActiveNotifications } from './notifications';
 import { attachLoadRecovery, type LoadRecovery } from './load-recovery';
 import {
@@ -110,8 +112,18 @@ import {
   refreshAfterEditingScript,
   refreshScript,
   runInPage,
+  saveInPage,
 } from './page-scripts';
 import { buildQuickCaptureUrl, SHARE_PATH } from './quick-capture';
+import {
+  createRefreshOthers,
+  isSamePage,
+  MAX_READING_WINDOWS,
+  placeBeside,
+  READING_MIN_HEIGHT,
+  READING_MIN_WIDTH,
+} from './reading-windows';
+import { createSafeQuit } from './safe-quit';
 import {
   guardFrameNavigation,
   isAllowedConsentRedirect,
@@ -121,6 +133,7 @@ import {
 import { createSignInRetryTarget } from './retry-target';
 import { answerSettings, createSettingsService } from './settings-service';
 import { shortcutLines } from './shortcut-list';
+import { spellingLanguageItems } from './spelling';
 import {
   createShortcutSetting,
   SHORTCUT_OFF,
@@ -138,6 +151,11 @@ import {
   type TrayMenuOptions,
 } from './tray';
 import { lookForTray } from './tray-support';
+import {
+  closeEvenIfHung,
+  createUnsavedGuard,
+  type UnsavedGuard,
+} from './unsaved-guard';
 import { createUpdateNotice, RELEASES_URL } from './update-notice';
 import { startAutoUpdates } from './updater';
 import { createUpdates } from './updates';
@@ -148,12 +166,13 @@ import {
   minimumSize,
   windowBoundsOptions,
 } from './window-state';
-import { nextZoomLevel } from './zoom';
+import { createZoom, parseZoomStep, ZOOM_CHANNEL, type ZoomStep } from './zoom';
 
 const WINDOW_STATE_FILE = 'window-state.json';
 const TRAY_HINT_FILE = 'tray-hint';
 const LAST_PAGE_FILE = 'last-page';
 const THEME_FILE = 'theme';
+const ZOOM_FILE = 'zoom';
 const NO_OFFLINE_COPY_FILE = 'no-offline-copy';
 const SHORTCUT_FILE = 'quick-capture-shortcut';
 // The keys the user has been told about, because another app has them.
@@ -182,6 +201,21 @@ const OPEN_COPY_WITHIN_MS = 2_000;
 const PAGE_COLORS = { light: '#fbfaff', dark: '#141019' };
 // Squirrel.Windows default app user model id for name "Notesploy" and exe "Notesploy.exe".
 const WINDOWS_APP_USER_MODEL_ID = 'com.squirrel.Notesploy.Notesploy';
+
+// A window with Notesploy's own pages: the main one, or a reading window beside it.
+interface AppWindow {
+  readonly window: BrowserWindow;
+  readonly contents: WebContents;
+  readonly isMain: boolean;
+  readonly guard: UnsavedGuard;
+  readonly findBar: FindBar;
+  // Loads a page from the start. A link inside the page does not (openIn).
+  load(url: string): void;
+  // The page to go back to when the one on screen is not Notesploy's.
+  retryUrl(): string;
+  // As its page last reported it.
+  theme?: 'dark' | 'light';
+}
 
 if (started) {
   // Handle creating/removing shortcuts on Windows when installing/uninstalling.
@@ -286,15 +320,30 @@ function runDesktopApp() {
     });
 
     contents.setWindowOpenHandler(({ url }) => {
-      const ownPath = inAppPath(url, appUrl.origin);
-      if (ownPath === undefined) openExternal(url);
-      else openInApp(new URL(ownPath, appUrl.origin).href);
+      const target = ownTarget(url);
+      if (target === undefined) openExternal(url);
+      else openInNewWindow(target, contents);
       return { action: 'deny' };
     });
 
     contents.on('context-menu', (_event, params) => {
       const template = buildContextMenuTemplate(params, {
         isPackaged: app.isPackaged,
+        isOwnLink: (url) => ownTarget(url) !== undefined,
+        onOpenOwnLink: (url) => {
+          const target = ownTarget(url) ?? appUrl.href;
+          const own = appWindowOf(contents);
+          if (own) openIn(own, target);
+          else openInApp(target);
+        },
+        onOpenInNewWindow: (url) =>
+          openInNewWindow(ownTarget(url) ?? appUrl.href, contents),
+        spellingLanguages: () =>
+          spellingLanguageItems(
+            process.platform,
+            contents.session,
+            app.getPreferredSystemLanguages(),
+          ),
         onOpenLink: (url) => openExternal(url),
         onCopyLink: (url) => clipboard.writeText(url),
         onInspect: (x, y) => contents.inspectElement(x, y),
@@ -308,6 +357,36 @@ function runDesktopApp() {
       Menu.buildFromTemplate(template).popup({
         window: BrowserWindow.fromWebContents(contents) ?? undefined,
       });
+    });
+  });
+
+  // Where a link to one of Notesploy's own pages leads, or undefined for one that belongs in the
+  // browser.
+  function ownTarget(url: string): string | undefined {
+    const ownPath = inAppPath(url, appUrl.origin);
+    return ownPath && new URL(ownPath, appUrl.origin).href;
+  }
+
+  // Every window that is open now, in the order they were opened.
+  const appWindows: AppWindow[] = [];
+  const readingWindows = () => appWindows.filter(({ isMain }) => !isMain);
+
+  function appWindowOf(contents: WebContents): AppWindow | undefined {
+    return appWindows.find((one) => one.contents === contents);
+  }
+
+  function focusedAppWindow(): AppWindow | undefined {
+    const focused = BrowserWindow.getFocusedWindow();
+    return appWindows.find(({ window }) => window === focused);
+  }
+
+  app.on('browser-window-created', (_event, window) => {
+    closeEvenIfHung({ window, page: window.webContents }, (callback, ms) =>
+      setTimeout(callback, ms),
+    );
+    // Windows only: it is about to shut down or to log off.
+    window.on('query-session-end', (event) => {
+      if (safeQuit.sessionEnding(event.reasons)) event.preventDefault();
     });
   });
 
@@ -351,7 +430,11 @@ function runDesktopApp() {
     if (theme !== pageTheme) {
       pageTheme = theme;
       writeUserFile(THEME_FILE, theme);
-      findBar?.refreshTheme();
+    }
+    const own = appWindowOf(event.sender);
+    if (own) {
+      own.theme = theme;
+      own.findBar.refreshTheme();
     }
     const window = BrowserWindow.fromWebContents(event.sender);
     window?.setBackgroundColor(PAGE_COLORS[theme]);
@@ -407,6 +490,15 @@ function runDesktopApp() {
       signInRetry.remember(url);
       loadInApp(url);
     },
+    onAccepted: () => {
+      // Quick capture can show the sign-in page, too.
+      for (const { webContents } of BrowserWindow.getAllWindows()) {
+        if (isAllowedOrigin(webContents.getURL(), appUrl.origin)) {
+          webContents.send(SIGN_IN_PROGRESS_CHANNEL);
+        }
+      }
+    },
+    isSignInPage: () => isSignInPage(appPage()),
     log: (message) => {
       if (!app.isPackaged) console.info(message);
     },
@@ -434,14 +526,34 @@ function runDesktopApp() {
     app,
     hasTray: () => trayReady,
     keepRunning: () => !quitOnClose,
+    hasOtherWindows: () => readingWindows().length > 0,
     onFirstHide: showTrayHint,
     hasShownHint: () => fs.existsSync(userDataFile(TRAY_HINT_FILE)),
     setShownHint: () => writeUserFile(TRAY_HINT_FILE, ''),
   });
-  // Electron does not emit before-quit when quitAndInstall() closes the windows; the updater's own
-  // event marks the quit so the windows are allowed to close. Windows session-end is handled per window.
-  app.on('before-quit', () => lifecycle.markQuitting());
+
+  // One for each window whose page can hold text (askBeforeLeaving).
+  const guards = new Map<BrowserWindow, UnsavedGuard>();
+  // However the app quits, its pages save first (safe-quit.ts).
+  const safeQuit = createSafeQuit({
+    guards: () => [...guards.values()],
+    hasWindows: () => BrowserWindow.getAllWindows().length > 0,
+    quit: () => app.quit(),
+    closeWindows: () => {
+      for (const window of BrowserWindow.getAllWindows()) window.close();
+    },
+    markQuitting: lifecycle.markQuitting,
+    cancelQuit: lifecycle.cancelQuit,
+    isQuitting: lifecycle.isQuitting,
+  });
+  app.on('before-quit', (event) => safeQuit.beforeQuit(event));
+  // Electron does not emit before-quit when quitAndInstall() closes the windows on macOS; the
+  // updater's own event marks the quit so the windows are allowed to close. On Windows it quits the
+  // app like anything else. Windows session-end is handled per window.
   lifecycle.attachUpdater(autoUpdater);
+  if (isMac) {
+    autoUpdater.on('before-quit-for-update', () => safeQuit.beforeUpdate());
+  }
 
   const windowStateKeeper = createWindowStateKeeper({
     writeFile: (contents) =>
@@ -485,6 +597,33 @@ function runDesktopApp() {
   const lastPage = createLastPage({
     read: () => fs.readFileSync(userDataFile(LAST_PAGE_FILE), 'utf8'),
     write: (text) => fs.writeFileSync(userDataFile(LAST_PAGE_FILE), text),
+  });
+
+  const zoom = createZoom({
+    read: () => fs.readFileSync(userDataFile(ZOOM_FILE), 'utf8'),
+    write: (text) => writeUserFile(ZOOM_FILE, text),
+  });
+
+  // Every change of the zoom goes through here: wheel, keys, menu, find bar and the bubble itself.
+  function changeZoom(contents: WebContents, step: ZoomStep): void {
+    zoom.step(contents, step, appWindowOf(contents)?.findBar.isOpen());
+  }
+
+  // For every window that shows pages to read or to write in.
+  function followZoom(contents: WebContents): void {
+    contents.on('zoom-changed', (_event, direction) =>
+      changeZoom(contents, direction),
+    );
+    contents.on('did-navigate', () => zoom.pageShown(contents));
+  }
+
+  ipcMain.on(ZOOM_CHANNEL, (event, value: unknown) => {
+    const step = parseZoomStep(value);
+    // Also from the shell's own pages. No other page can be in one of our windows.
+    const isOwn =
+      event.senderFrame?.parent === null &&
+      BrowserWindow.fromWebContents(event.sender) !== null;
+    if (step && isOwn) changeZoom(event.sender, step);
   });
 
   // The key that protects the offline copy is kept by the operating system.
@@ -549,21 +688,19 @@ function runDesktopApp() {
       isNetworkUp: () => net.isOnline(),
       isAppPage: isWorkspacePath,
       isInUse: () =>
-        mainWindowRef !== undefined &&
-        !mainWindowRef.isDestroyed() &&
-        mainWindowRef.isVisible() &&
-        !mainWindowRef.isMinimized(),
+        appWindows.some(
+          ({ window }) => window.isVisible() && !window.isMinimized(),
+        ),
       refreshPages: async () => {
-        const contents = appPage();
-        if (contents) await runInPage(contents.mainFrame, refreshScript());
+        await Promise.all(appPages().map(refreshPage));
       },
       onReachable: () => {
         // The offline page has a timer of its own, but there is no need to wait for it.
-        if (!mainWindowRef || mainWindowRef.isDestroyed()) return;
-        if (mainWindowRef.webContents.getURL().startsWith('data:')) {
-          mainLoad?.(signInRetry.current() ?? startUrl());
+        for (const { contents, load, retryUrl } of appWindows) {
+          if (contents.getURL().startsWith('data:')) load(retryUrl());
         }
       },
+      onNoteKept: () => refreshOthers.changed(),
       onFrameOutdated: async () => {
         // Only a page nobody has used yet, or not for a while, is loaded again. It looks the same
         // but for the news.
@@ -581,12 +718,16 @@ function runDesktopApp() {
       },
       onRefused: () => {
         void dialogs?.needsConnection();
-        const contents = appPage();
+        // The one somebody has just clicked in.
+        const contents = pageOf(focusedAppWindow()) ?? appPage();
         if (contents) void runInPage(contents.mainFrame, PAGE_STAYS);
       },
       onStatus: showOfflineStatus,
       onSynced: () => settings.changed(),
-      onSignedOut: () => lastPage.clear(),
+      onSignedOut: () => {
+        lastPage.clear();
+        closeReadingWindows();
+      },
       log: (message) => {
         if (!app.isPackaged) console.info(message);
       },
@@ -607,7 +748,7 @@ function runDesktopApp() {
           noLink: true,
           ...box,
         };
-        const parent = focusMainWindow();
+        const parent = focusedAppWindow()?.window ?? focusMainWindow();
         const { response } = await (parent
           ? dialog.showMessageBox(parent, options)
           : dialog.showMessageBox(options));
@@ -634,9 +775,45 @@ function runDesktopApp() {
       : undefined;
   }
 
+  // A window's page, when it is one of Notesploy's own.
+  function pageOf(own: AppWindow | undefined): WebContents | undefined {
+    if (!own || own.window.isDestroyed()) return undefined;
+    return isAllowedOrigin(own.contents.getURL(), appUrl.origin)
+      ? own.contents
+      : undefined;
+  }
+
+  // The same for all windows, the main one included.
+  function appPages(): WebContents[] {
+    return appWindows.flatMap((own) => pageOf(own) ?? []);
+  }
+
+  function isSignInPage(contents: WebContents | undefined): boolean {
+    return URL.parse(contents?.getURL() ?? '')?.pathname === '/login';
+  }
+
+  async function refreshPage(contents: WebContents): Promise<void> {
+    await runInPage(contents.mainFrame, refreshScript());
+  }
+
+  // Two windows can show the same note or list.
+  const refreshOthers = createRefreshOthers<AppWindow>({
+    windows: () => appWindows,
+    isFocused: ({ window }) => window.isFocused(),
+    refresh: (own) => {
+      const contents = pageOf(own);
+      if (contents) void refreshPage(contents);
+    },
+    now: () => Date.now(),
+    setTimeout: (callback, ms) => setTimeout(callback, ms),
+    clearTimeout: (timer) => clearTimeout(timer as NodeJS.Timeout),
+  });
+
   function showOfflineStatus(status: OfflineStatus): void {
     _tray?.setToolTip(trayTooltip(status));
-    appPage()?.send(OFFLINE_STATUS_CHANNEL, status);
+    for (const contents of appPages()) {
+      contents.send(OFFLINE_STATUS_CHANNEL, status);
+    }
     settings.changed();
   }
 
@@ -680,7 +857,12 @@ function runDesktopApp() {
   ipcMain.on(NOTIFICATION_CHANNEL, (event, value: unknown) => {
     const request = isFromApp(event) ? parseNotification(value) : undefined;
     if (!request) return;
-    showNotification(request.title, request.body, () => openMainWindow());
+    const { title, body, path: page = '' } = request;
+    showNotification(title, body, () => {
+      const target = page && ownTarget(new URL(page, appUrl.origin).href);
+      if (target) openInApp(target);
+      else openMainWindow();
+    });
   });
   // Only from the form this process itself put into the quick capture window.
   function isFromCaptureForm(event: {
@@ -781,7 +963,6 @@ function runDesktopApp() {
   // Loads a page through the recovery wrapper, which arms the stall timer for app pages.
   let mainLoad: ((url: string) => void) | undefined;
   let mainWindowRef: BrowserWindow | undefined;
-  let findBar: FindBar | undefined;
   // Whether the user has typed, clicked or scrolled in the page since it was loaded.
   let pageUsed = false;
   // Since when the main window has not been the one in use. Undefined while it is.
@@ -815,37 +996,72 @@ function runDesktopApp() {
     window.once('ready-to-show', show);
   }
 
-  // A page may have text that is not saved yet. Electron would silently refuse to leave it.
+  // A page may have text that is not saved yet. Electron would silently refuse to leave it. Here it
+  // saves first, and the user is asked only when that did not work (unsaved-guard.ts).
   function askBeforeLeaving(
     window: BrowserWindow,
     recovery: LoadRecovery,
-  ): void {
-    window.webContents.on('will-prevent-unload', (event) => {
-      // It may be hidden in the tray, and the question is about what it shows.
-      showWindow(window);
-      const choice = dialog.showMessageBoxSync(window, {
-        type: 'warning',
-        title: 'Notesploy',
-        message: 'Your last change is not saved yet',
-        detail: 'If you leave this page now, that change is lost.',
-        buttons: ['Stay', 'Leave anyway'],
-        defaultId: 0,
-        cancelId: 0,
-        noLink: true,
-      });
-      if (choice === 1) {
-        event.preventDefault();
-        recovery.restartTimers();
-      } else {
-        lifecycle.cancelQuit();
-      }
+  ): UnsavedGuard {
+    const contents = window.webContents;
+    const guard = createUnsavedGuard({
+      window,
+      page: contents,
+      save: async () => saveInPage(contents.mainFrame),
+      ask: async () => {
+        // It may be hidden in the tray, and the question is about what it shows.
+        showWindow(window);
+        const { protocol, pathname } = new URL(contents.getURL());
+        const isNewText = protocol === 'data:' || pathname === SHARE_PATH;
+        // Not the kind that blocks: until it is answered, the page can still save.
+        const { response } = await dialog.showMessageBox(window, {
+          type: 'warning',
+          title: 'Notesploy',
+          message: isNewText
+            ? 'This text is not saved yet'
+            : 'Your last change could not be saved',
+          detail: 'If you leave now, it is lost.',
+          buttons: ['Stay', 'Leave anyway'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+        });
+        return response === 1;
+      },
+      loading: () => {
+        const url = recovery.loading();
+        return url === undefined ? undefined : () => recovery.load(url);
+      },
+      leaveAgain: () => contents.send(LEAVE_AGAIN_CHANNEL),
+      quit: safeQuit,
+      now: () => Date.now(),
     });
+    guards.set(window, guard);
+    window.on('closed', () => guards.delete(window));
+    return guard;
+  }
+
+  // Loads the page of a window again. In place of the offline page, that is another try.
+  function reload(window: BrowserWindow | null, ignoringCache: boolean): void {
+    if (!window) return;
+    const contents = window.webContents;
+    const own = appWindowOf(contents);
+    if (own && contents.getURL().startsWith('data:')) {
+      own.load(own.retryUrl());
+      return;
+    }
+    const again = () => {
+      if (ignoringCache) contents.reloadIgnoringCache();
+      else contents.reload();
+    };
+    const guard = guards.get(window);
+    if (guard) guard.leave(again);
+    else again();
   }
 
   // Back and forward skip the offline page, which leaves data: entries in the history.
-  function goInHistory(step: -1 | 1): void {
-    const history = appPage()?.navigationHistory;
-    if (!history) return;
+  function goInHistory(own: AppWindow | undefined, step: -1 | 1): void {
+    const history = pageOf(own)?.navigationHistory;
+    if (!own || !history) return;
     for (
       let index = history.getActiveIndex() + step;
       index >= 0 && index < history.length();
@@ -854,7 +1070,7 @@ function runDesktopApp() {
       if (!isAllowedOrigin(history.getEntryAtIndex(index).url, appUrl.origin)) {
         continue;
       }
-      history.goToIndex(index);
+      own.guard.leave(() => history.goToIndex(index));
       return;
     }
   }
@@ -871,10 +1087,7 @@ function runDesktopApp() {
   }
 
   // Hidden when the computer started the app: the page loads, and the window waits in the tray.
-  function createWindow(
-    firstUrl: string = startUrl(),
-    hidden = false,
-  ): BrowserWindow {
+  function createMainWindow(hidden: boolean): BrowserWindow {
     const savedState = loadWindowState({
       readFile: () => fs.readFileSync(userDataFile(WINDOW_STATE_FILE), 'utf8'),
       displays: screen.getAllDisplays(),
@@ -887,8 +1100,6 @@ function runDesktopApp() {
       ...minimumSize(savedState),
       ...windowChrome(),
     });
-
-    if (!isMac) mainWindow.setMenuBarVisibility(false);
     const placeWindow = () => {
       applyMaximized(mainWindow, savedState);
       windowStateKeeper.track(mainWindow);
@@ -897,23 +1108,60 @@ function runDesktopApp() {
     if (hidden) mainWindow.once('show', placeWindow);
     else placeWindow();
     lifecycle.attach(mainWindow);
-
     mainWindow.on('page-title-updated', (event) => event.preventDefault());
-    if (!hidden) showWhenReady(mainWindow);
+    return mainWindow;
+  }
+
+  // A window to read in, beside the one it was opened from. It closes for real and is not reopened
+  // at the next start. Its title is the page's, to tell it from the others in the taskbar.
+  function createReadingWindow(opener: BrowserWindow): BrowserWindow {
+    return new BrowserWindow({
+      title: 'Notesploy',
+      ...placeBeside(
+        opener.getNormalBounds(),
+        appWindows.map(({ window }) => window.getNormalBounds()),
+        screen.getDisplayMatching(opener.getBounds()).workArea,
+      ),
+      minWidth: READING_MIN_WIDTH,
+      minHeight: READING_MIN_HEIGHT,
+      ...windowChrome(),
+    });
+  }
+
+  // Everything both kinds of window have: recovery, find, zoom, status, back and forward, and the
+  // care for unsaved text. Without an opener it is the main window.
+  function createWindow(
+    firstUrl: string = startUrl(),
+    {
+      opener,
+      hidden = false,
+    }: { opener?: BrowserWindow; hidden?: boolean } = {},
+  ): void {
+    const isMain = opener === undefined;
+    const window = opener
+      ? createReadingWindow(opener)
+      : createMainWindow(hidden);
+    const contents = window.webContents;
+    if (!isMac) window.setMenuBarVisibility(false);
+    if (!hidden) showWhenReady(window);
 
     if (!app.isPackaged) {
-      mainWindow.webContents.once('did-navigate', (_event, url, status) => {
+      contents.once('did-navigate', (_event, url, status) => {
         console.info(
           `Notesploy navigation: HTTP ${status} ${new URL(url).origin}`,
         );
       });
     }
 
-    // Attached before the first load so a failed or stalled load shows the offline page. Its
-    // Try again goes to the pending deep link when there is one.
-    const recovery = attachLoadRecovery(mainWindow.webContents, {
+    // Where a reading window is, or is on its way to.
+    let page = firstUrl;
+    // A try after an outage goes to the pending deep link when there is one.
+    const retryUrl = () =>
+      isMain ? (signInRetry.current() ?? startUrl()) : page;
+    // Attached before the first load so a failed or stalled load shows the offline page.
+    const recovery = attachLoadRecovery(contents, {
       appUrl: appUrl.href,
-      retryUrl: () => signInRetry.current() ?? startUrl(),
+      retryUrl,
       canRecover: () => offline?.canShowPages() ?? false,
       recover: (url) => {
         if (!offline?.canShowPages()) return undefined;
@@ -923,63 +1171,108 @@ function runDesktopApp() {
           ? url
           : new URL('/library', appUrl.origin).href;
       },
-      isWebApp: () => runInPage(mainWindow.webContents.mainFrame, IS_WEB_APP),
+      isWebApp: () => runInPage(contents.mainFrame, IS_WEB_APP),
       isDark,
       now: () => Date.now(),
       setTimeout: (callback, ms) => setTimeout(callback, ms),
     });
-    mainLoad = recovery.load;
-    mainWindowRef = mainWindow;
+    if (isMain) {
+      mainLoad = recovery.load;
+      mainWindowRef = window;
+    }
 
-    const contents = mainWindow.webContents;
-    findBar = createFindBar({
-      window: mainWindow,
-      WebContentsView,
-      ipcMain,
-      preloadPath: path.join(__dirname, 'find-bar-preload.cjs'),
-      isDark,
-      devTools: !app.isPackaged,
+    const own: AppWindow = {
+      window,
+      contents,
+      isMain,
+      load: recovery.load,
+      retryUrl,
+      guard: askBeforeLeaving(window, recovery),
+      findBar: createFindBar({
+        window,
+        WebContentsView,
+        ipcMain,
+        preloadPath: path.join(__dirname, 'find-bar-preload.cjs'),
+        isDark: () => (own.theme ? own.theme === 'dark' : isDark()),
+        onZoom: (step) => changeZoom(contents, step),
+        onReload: (ignoringCache) => reload(window, ignoringCache),
+        isOffline: () => offline?.status().offline ?? false,
+        onSearchAll: (text) =>
+          openIn(
+            own,
+            new URL(`/library?query=${encodeURIComponent(text)}`, appUrl).href,
+          ),
+        devTools: !app.isPackaged,
+      }),
+    };
+    appWindows.push(own);
+    window.on('closed', () => {
+      appWindows.splice(appWindows.indexOf(own), 1);
+      if (!isMain) lifecycle.otherWindowClosed();
     });
 
-    contents.on('before-input-event', (_event, input) => {
-      if (input.type === 'keyDown') pageUsed = true;
-    });
-    // Fingers as well as the mouse.
-    contents.on('input-event', (_event, { type }) => {
-      if (USES_PAGE.has(type)) pageUsed = true;
-    });
-    contents.on('zoom-changed', (_event, direction) => {
-      contents.setZoomLevel(nextZoomLevel(contents.getZoomLevel(), direction));
-    });
+    if (isMain) {
+      contents.on('before-input-event', (_event, input) => {
+        if (input.type === 'keyDown') pageUsed = true;
+      });
+      // Fingers as well as the mouse.
+      contents.on('input-event', (_event, { type }) => {
+        if (USES_PAGE.has(type)) pageUsed = true;
+      });
+      window.on('focus', () => {
+        leftAt = undefined;
+      });
+      window.on('blur', () => {
+        leftAt = Date.now();
+      });
+    }
+    followZoom(contents);
     // The back and forward buttons of a mouse or keyboard, and the swipe on a Mac trackpad.
-    mainWindow.on('app-command', (event, command) => {
+    window.on('app-command', (event, command) => {
       if (command !== 'browser-backward' && command !== 'browser-forward') {
         return;
       }
       event.preventDefault();
-      goInHistory(command === 'browser-backward' ? -1 : 1);
+      goInHistory(own, command === 'browser-backward' ? -1 : 1);
     });
-    mainWindow.on('swipe', (_event, direction) => {
-      if (direction === 'left') goInHistory(-1);
-      if (direction === 'right') goInHistory(1);
+    window.on('swipe', (_event, direction) => {
+      if (direction === 'left') goInHistory(own, -1);
+      if (direction === 'right') goInHistory(own, 1);
     });
-    mainWindow.on('focus', () => {
-      leftAt = undefined;
+    window.on('focus', () => {
       offline?.focused();
+      refreshOthers.focused(own);
     });
-    mainWindow.on('blur', () => {
-      leftAt = Date.now();
-    });
-    askBeforeLeaving(mainWindow, recovery);
 
+    // The addresses this window has asked for since the page that it shows now.
+    let asked: string[] = [];
+    const pathOf = (url: string) => {
+      const { pathname, search } = new URL(url);
+      return pathname + search;
+    };
+    contents.on('did-start-navigation', (details) => {
+      if (!details.isMainFrame || details.isSameDocument) return;
+      asked = [pathOf(details.url)];
+    });
+    contents.on('did-redirect-navigation', (details) => {
+      if (details.isMainFrame) asked.push(pathOf(details.url));
+    });
+
+    let wasSignInPage = false;
     const pageShown = (url: string) => {
-      lastPage.record(url, appUrl.origin);
-      if (isAllowedOrigin(url, appUrl.origin)) {
-        offline?.pageOpened(new URL(url).pathname);
+      if (isMain) lastPage.record(url, appUrl.origin);
+      if (!isAllowedOrigin(url, appUrl.origin)) return;
+      const { pathname } = new URL(url);
+      offline?.pageOpened(pathname);
+      if (isWorkspacePath(pathname)) {
+        page = url;
+        // Somebody has signed in here. The other windows need not ask for it again.
+        if (wasSignInPage) leaveSignInPages();
       }
+      wasSignInPage = pathname === '/login';
     };
     contents.on('did-navigate', (_event, url, status) => {
-      pageUsed = false;
+      if (isMain) pageUsed = false;
       if (status < 400) pageShown(url);
     });
     contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
@@ -990,20 +1283,28 @@ function runDesktopApp() {
         return;
       }
       contents.send(OFFLINE_STATUS_CHANNEL, offline.status());
-      const target = offline.takePendingPath();
+      const target = offline.takePendingPath(asked);
       void (async () => {
         // The copy holds the Library as a whole page; any other page opens inside it.
         if (target !== undefined) {
           await runInPage(contents.mainFrame, navigateScript(target));
         }
-        offline?.opened();
+        offline?.opened(isMain);
       })();
     });
 
-    // A deep link waits until the Notesploy origin itself has loaded. The offline page also
-    // finishes loading, so its finish is ignored and the link stays pending for the retry.
-    mainWindow.webContents.on('did-finish-load', () => {
-      const current = mainWindow.webContents.getURL();
+    if (isMain) {
+      openPendingLinks(contents);
+      offline?.openFromCopy();
+    }
+    recovery.load(firstUrl);
+  }
+
+  // A deep link waits until the Notesploy origin itself has loaded. The offline page also finishes
+  // loading, so its finish is ignored and the link stays pending for the retry.
+  function openPendingLinks(contents: WebContents): void {
+    contents.on('did-finish-load', () => {
+      const current = contents.getURL();
       signInRetry.pageLoaded(current, appUrl.origin);
       if (!isAllowedOrigin(current, appUrl.origin)) return;
       const link = pendingLink;
@@ -1013,15 +1314,51 @@ function runDesktopApp() {
       if (link.type === 'open' && pendingTargetFor(link) === current) return;
       openDeepLink(link);
     });
-
-    offline?.openFromCopy();
-    recovery.load(firstUrl);
-    return mainWindow;
   }
 
-  // The main window, not a quick capture window that may also be open.
-  const isMainWindowFocused = () =>
-    mainWindowRef?.isDestroyed() === false && mainWindowRef.isFocused();
+  // Opens a page beside the window that has the link, so that one keeps its place. A link in any
+  // other window, such as quick capture, opens in the main one.
+  function openInNewWindow(target: string, from: WebContents): void {
+    const opener = appWindowOf(from);
+    if (!opener) {
+      openInApp(target);
+      return;
+    }
+    const open = readingWindows();
+    const same = open.find((one) => isSamePage(one.retryUrl(), target));
+    if (same) {
+      if (same.contents.getURL() === target) showWindow(same.window);
+      else openIn(same, target);
+    } else if (open.length < MAX_READING_WINDOWS) {
+      createWindow(target, { opener: opener.window });
+    } else {
+      void dialog.showMessageBox(opener.window, {
+        type: 'none',
+        title: 'Notesploy',
+        message: `You already have ${MAX_READING_WINDOWS} extra windows open`,
+        detail: 'Close one of them to open another.',
+        noLink: true,
+      });
+    }
+  }
+
+  // Nobody is signed in any more, or somebody else. What the windows show is not for them.
+  function closeReadingWindows(): void {
+    const open = readingWindows();
+    const wasUsed = open.some(({ window }) => window.isFocused());
+    for (const { window } of open) window.close();
+    if (!wasUsed) return;
+    // Signed out from there: the main window does not know it yet.
+    openMainWindow();
+    const contents = appPage();
+    if (contents) void refreshPage(contents);
+  }
+
+  function leaveSignInPages(): void {
+    for (const { contents, load, retryUrl } of appWindows) {
+      if (isSignInPage(contents)) load(retryUrl());
+    }
+  }
 
   function focusMainWindow(): BrowserWindow | undefined {
     const window =
@@ -1037,13 +1374,21 @@ function runDesktopApp() {
     else createWindow(target);
   }
 
-  // Shows the main window and opens a page in it, as a link inside the page would. Used by deep
-  // links and Settings, which are explicit requests to go to a page.
+  // Shows the main window and opens a page in it. Used by deep links, notifications and Settings,
+  // which are explicit requests to go to a page.
   function openInApp(target: string): void {
-    const page = focusMainWindow() ? appPage() : undefined;
+    const main = appWindows.find(({ isMain }) => isMain);
+    if (main) openIn(main, target);
+    else createWindow(target);
+  }
+
+  // Shows a window and opens a page in it, as a link inside the page would.
+  function openIn(own: AppWindow, target: string): void {
+    showWindow(own.window);
+    const page = pageOf(own);
     const { pathname, search, hash } = new URL(target);
     if (!page || !isWorkspacePath(pathname)) {
-      loadInApp(target);
+      own.load(target);
       return;
     }
     // The frame itself, because the whole page counts as loading until its last picture is there.
@@ -1051,7 +1396,7 @@ function runDesktopApp() {
       page.mainFrame,
       navigateScript(pathname + search + hash, 1_000),
     ).then((opened) => {
-      if (!opened) loadInApp(target);
+      if (!opened && !own.window.isDestroyed()) own.load(target);
     });
   }
 
@@ -1144,6 +1489,7 @@ function runDesktopApp() {
       if (captureState?.window === captureWindow) captureState = undefined;
     });
     askBeforeLeaving(captureWindow, recovery);
+    followZoom(captureWindow.webContents);
     captureState = { window: captureWindow, load: recovery.load };
     recovery.load(target);
   }
@@ -1506,15 +1852,17 @@ function runDesktopApp() {
           onOfflineCopy: () => void dialogs?.showCopy(),
           onOpenSettings: () =>
             openInApp(new URL('/settings', appUrl.origin).href),
-          // These keys work in the quick capture window too, but mean the main window.
-          onBack: () => {
-            if (isMainWindowFocused()) goInHistory(-1);
-          },
-          onForward: () => {
-            if (isMainWindowFocused()) goInHistory(1);
-          },
-          onFind: () => {
-            if (isMainWindowFocused()) findBar?.open();
+          // These keys work in the quick capture window too, but are not for it.
+          onBack: () => goInHistory(focusedAppWindow(), -1),
+          onForward: () => goInHistory(focusedAppWindow(), 1),
+          onFind: () => focusedAppWindow()?.findBar.open(),
+          onFindNext: () => focusedAppWindow()?.findBar.next(),
+          onFindPrevious: () => focusedAppWindow()?.findBar.previous(),
+          onReload: (ignoringCache) =>
+            reload(BrowserWindow.getFocusedWindow(), ignoringCache),
+          onZoom: (step) => {
+            const contents = focusedPage();
+            if (contents) changeZoom(contents, step);
           },
           onOpenLink: (url) => openExternal(url),
           onKeyboardShortcuts: showKeyboardShortcuts,
@@ -1578,7 +1926,12 @@ function runDesktopApp() {
               /^\/api\/(?!ask\/)/.test(pathname) &&
               // The outbox sends its own requests, and knows what they changed.
               details.webContentsId !== undefined;
-        if (changes) mode.pageChanged(pathname);
+        if (!changes) return;
+        mode.pageChanged(pathname);
+        const by = appWindows.find(
+          ({ contents }) => contents.id === details.webContentsId,
+        );
+        if (by) refreshOthers.changed(by);
       },
     );
     powerMonitor.on('resume', () => mode.checkConnection());
@@ -1587,7 +1940,7 @@ function runDesktopApp() {
     // A link that started the app is for the user to see.
     const hidden =
       !pendingLink && startsHidden(process.argv, process.platform, app);
-    createWindow(startUrl(), hidden);
+    createWindow(startUrl(), { hidden });
 
     const keys = createShortcutSetting({
       globalShortcut,
@@ -1627,9 +1980,7 @@ function runDesktopApp() {
 
     // On OS X it's common to re-create a window when the dock icon is clicked.
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createWindow();
-      }
+      if (!mainWindowRef || mainWindowRef.isDestroyed()) createWindow();
     });
 
     startAutoUpdates({

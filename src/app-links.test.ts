@@ -10,6 +10,8 @@ describe('inAppPath', () => {
     `/library/t/${ID}`,
     '/library?query=tax+return',
     `/guides/${ID}?tool=quiz`,
+    `/bookmarks/${ID}?passage=3`,
+    '/bookmarks/clean-up',
     '/settings/help#help-heading',
     '/settings',
     '/settings?section=billing',

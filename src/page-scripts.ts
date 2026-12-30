@@ -61,6 +61,33 @@ export function navigateScript(path: string, waitMs = 5_000): string {
   );
 }
 
+// How long the app waits for that when the page is about to go: to quit, to close or to load again.
+export const LEAVE_WITHIN_MS = 3_000;
+
+// A page without the web app's router has nothing that could save by itself.
+const SAVE_NOW = `(async () => {
+  const router = window.__reactRouterDataRouter;${SAVED}
+  try {
+    if (isSaved()) return 'saved';
+    if (!router?.state?.fetchers) return 'unsaved';
+    return (await saveAll(${LEAVE_WITHIN_MS - 500})) ? 'saved' : 'unsaved';
+  } catch {
+    return 'unsaved';
+  }
+})()`;
+
+/** 'silent' is a page that hangs or is gone. There is nothing to be had from it. */
+export type SaveResult = 'saved' | 'unsaved' | 'silent';
+
+/** Has the page save what is not saved yet, and says how that went. Never takes longer than this. */
+export async function saveInPage(
+  target: ScriptTarget,
+  limitMs = LEAVE_WITHIN_MS,
+): Promise<SaveResult> {
+  const result = await answerFrom(target, SAVE_NOW, limitMs);
+  return result === 'saved' || result === 'unsaved' ? result : 'silent';
+}
+
 const REFRESH = `
   // Tells the web app that the pages it has in memory are old.
   const age = () => window.dispatchEvent(new Event('focus'));
@@ -144,17 +171,24 @@ export async function runInPage(
   script: string,
   limitMs = 20_000,
 ): Promise<boolean> {
+  return (await answerFrom(target, script, limitMs)) === true;
+}
+
+async function answerFrom(
+  target: ScriptTarget,
+  script: string,
+  limitMs: number,
+): Promise<unknown> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const result = await Promise.race([
+    return await Promise.race([
       target.executeJavaScript(script),
       new Promise((resolve) => {
-        timer = setTimeout(() => resolve(false), limitMs);
+        timer = setTimeout(resolve, limitMs);
       }),
     ]);
-    return result === true;
   } catch {
-    return false;
+    return undefined;
   } finally {
     clearTimeout(timer);
   }

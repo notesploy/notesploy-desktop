@@ -1,5 +1,5 @@
 import type { WebPreferences } from 'electron';
-import { nextZoomLevel } from './zoom';
+import type { ZoomStep } from './zoom';
 
 // Electron-free core of the find bar: a small view over the top right of a window, with the
 // search itself run on the window's page. main.ts passes the Electron classes in.
@@ -16,6 +16,8 @@ export const FIND_BAR_FOCUS_CHANNEL = 'notesploy:find-bar-focus';
 export const MAX_QUERY_LENGTH = 500;
 const TITLE_BAR_HEIGHT = 40;
 const BAR_WIDTH = 376;
+// With the button that searches all notes.
+const WIDE_BAR_WIDTH = 540;
 // The card inside is 44 px high; the rest is room for its shadow.
 const BAR_HEIGHT = 60;
 const CARD_MARGIN = 8;
@@ -28,6 +30,8 @@ export type FindBarRequest =
   | { type: 'query'; text: string }
   | { type: 'next' }
   | { type: 'previous' }
+  // Look for the same text in all notes.
+  | { type: 'search' }
   | { type: 'close' };
 
 export interface FindBarState {
@@ -35,6 +39,10 @@ export interface FindBarState {
   counter: string;
   // The last search found nothing.
   missing: boolean;
+  // Nothing on this page, which only shows a part of what there is.
+  elsewhere?: boolean;
+  // The button that searches all notes.
+  canSearchAll?: boolean;
 }
 
 export interface FindBarKeyInput {
@@ -55,10 +63,6 @@ export interface FindBarPage {
   stopFindInPage(action: 'clearSelection' | 'keepSelection'): void;
   focus(): void;
   getURL(): string;
-  reload(): void;
-  reloadIgnoringCache(): void;
-  getZoomLevel(): number;
-  setZoomLevel(level: number): void;
   on(
     event: 'found-in-page',
     listener: (
@@ -126,12 +130,21 @@ export interface FindBarDeps<V extends FindBarView> {
   // Full path of find-bar-preload.cjs.
   preloadPath: string;
   isDark(): boolean;
+  onZoom(step: ZoomStep): void;
+  onReload(ignoringCache: boolean): void;
+  // The search of all notes needs Notesploy.
+  isOffline(): boolean;
+  onSearchAll(text: string): void;
   devTools?: boolean;
 }
 
 export interface FindBar {
   // Shows the bar, or returns to it, with the last query selected.
   open(): void;
+  // The next or the previous match. Opens the bar with the last query when it is closed. When it
+  // is open, the focus stays where it is.
+  next(): void;
+  previous(): void;
   // Ends the search, hides the bar and gives the page the focus.
   close(): void;
   isOpen(): boolean;
@@ -151,6 +164,7 @@ export function parseFindBarRequest(
     case 'ready':
     case 'next':
     case 'previous':
+    case 'search':
     case 'close':
       return { type };
     case 'query':
@@ -166,9 +180,17 @@ export function matchCounter(current: number, total: number): string {
   return total > 0 ? `${current} of ${total}` : 'No matches';
 }
 
+// These add their cards while one scrolls, so a note that is not on the page may well exist.
+const LIST_PAGE =
+  /^\/(?:library(?:\/(?:collections|spaces)(?:\/[^/]+)?)?|bookmarks)$/;
+
+export function isListPage(url: string): boolean {
+  return LIST_PAGE.test(URL.parse(url)?.pathname ?? '');
+}
+
 // The bar sits right under the title strip, so it never covers the caption buttons.
-export function findBarBounds(contentWidth: number) {
-  const width = Math.min(BAR_WIDTH, contentWidth);
+export function findBarBounds(contentWidth: number, isWide = false) {
+  const width = Math.min(isWide ? WIDE_BAR_WIDTH : BAR_WIDTH, contentWidth);
   return {
     x: Math.max(0, contentWidth - width - RIGHT_GAP),
     y: TITLE_BAR_HEIGHT,
@@ -220,6 +242,9 @@ const STYLES = `
     white-space: nowrap;
   }
   html.missing #counter { color: var(--missing); }
+  html.elsewhere #counter { color: var(--muted); }
+  #search-all { display: none; width: auto; margin-right: 6px; padding: 0 10px; color: var(--ring); font-size: 13px; font-weight: 500; white-space: nowrap; }
+  html.can-search-all #search-all { display: block; }
   .line { width: 1px; height: 20px; margin-right: 4px; background: var(--line); }
   button {
     display: grid;
@@ -258,6 +283,7 @@ export function renderFindBar(dark: boolean): string {
   <div class="bar" role="search">
     <input type="text" id="query" aria-label="Find in page" placeholder="Find in page" maxlength="${MAX_QUERY_LENGTH}" autocomplete="off" autocapitalize="off" spellcheck="false" autofocus>
     <span id="counter" role="status"></span>
+    <button type="button" id="search-all" title="Search all notes (Enter)">Search all notes</button>
     <span class="line" aria-hidden="true"></span>
     ${button('previous', 'Previous match', 'Shift+Enter', 'M6 15l6-6 6 6')}
     ${button('next', 'Next match', 'Enter', 'M6 9l6 6 6-6')}
@@ -292,17 +318,25 @@ export function createFindBar<V extends FindBarView>(
   let requestId = 0;
   let counter = '';
   let missing = false;
+  let isElsewhere = false;
+  let canSearchAll = false;
   let pagePath: string | undefined;
 
   function sendState(): void {
     if (!view || !ready) return;
     const state: FindBarState = { dark: deps.isDark(), counter, missing };
+    if (isElsewhere) state.elsewhere = true;
+    if (canSearchAll) state.canSearchAll = true;
     view.webContents.send(FIND_BAR_STATE_CHANNEL, state);
   }
 
   function setCounter(text: string, nothingFound = false): void {
-    counter = text;
+    const wasWide = canSearchAll;
     missing = nothingFound;
+    isElsewhere = nothingFound && isListPage(page.getURL());
+    canSearchAll = isElsewhere && !deps.isOffline();
+    counter = isElsewhere ? 'Not on this page' : text;
+    if (open && canSearchAll !== wasWide) place();
     sendState();
   }
 
@@ -344,35 +378,31 @@ export function createFindBar<V extends FindBarView>(
   }
 
   function place(): void {
-    view?.setBounds(findBarBounds(window.getContentSize()[0]));
+    view?.setBounds(findBarBounds(window.getContentSize()[0], canSearchAll));
   }
 
-  // Reload and zoom from the View menu act on whatever has the focus, which would be the bar
-  // itself while the user types in it. Those keys go to the page instead.
+  // Reload and zoom from the bar mean the page, not the bar itself that has the focus.
   function handlePageKey(input: FindBarKeyInput): boolean {
     if (input.type !== 'keyDown' || input.alt) return false;
     if (input.key === 'F5') {
-      if (input.control) page.reloadIgnoringCache();
-      else page.reload();
+      deps.onReload(input.control || input.shift);
       return true;
     }
     if (!input.control && !input.meta) return false;
     switch (input.key) {
       case '=':
       case '+':
-        page.setZoomLevel(nextZoomLevel(page.getZoomLevel(), 'in'));
+        deps.onZoom('in');
         return true;
       case '-':
-        page.setZoomLevel(nextZoomLevel(page.getZoomLevel(), 'out'));
+        deps.onZoom('out');
         return true;
       case '0':
-        page.setZoomLevel(0);
+        deps.onZoom('reset');
         return true;
       case 'r':
-        page.reload();
-        return true;
       case 'R':
-        page.reloadIgnoringCache();
+        deps.onReload(input.shift);
         return true;
       default:
         return false;
@@ -437,7 +467,14 @@ export function createFindBar<V extends FindBarView>(
     if (!open) return;
     if (request.type === 'query') search(request.text);
     else if (request.type === 'close') close();
+    else if (request.type === 'search') searchAll();
     else find(request.type === 'next');
+  }
+
+  function searchAll(): void {
+    if (!canSearchAll || deps.isOffline()) return;
+    close();
+    deps.onSearchAll(query);
   }
 
   function destroy(): void {
@@ -483,20 +520,29 @@ export function createFindBar<V extends FindBarView>(
   });
   window.on('closed', destroy);
 
+  function show(): void {
+    if (destroyed) return;
+    const bar = view ?? createView();
+    if (!open) {
+      open = true;
+      pagePath = pathOf(page.getURL());
+      sendState();
+      place();
+      bar.setVisible(true);
+    }
+    bar.webContents.focus();
+    focusBar();
+  }
+
+  function step(forward: boolean): void {
+    if (!open) show();
+    if (open) find(forward);
+  }
+
   return {
-    open() {
-      if (destroyed) return;
-      const bar = view ?? createView();
-      if (!open) {
-        open = true;
-        pagePath = pathOf(page.getURL());
-        sendState();
-        place();
-        bar.setVisible(true);
-      }
-      bar.webContents.focus();
-      focusBar();
-    },
+    open: show,
+    next: () => step(true),
+    previous: () => step(false),
     close,
     isOpen: () => open,
     refreshTheme: sendState,

@@ -7,7 +7,7 @@ import {
 } from './offline-mode';
 import type { OutboxItem } from './outbox';
 import { keepOpenNotes } from './open-notes';
-import { KEPT_HEADER, TRIED_HEADER } from './responder';
+import { FROM_HEADER, KEPT_HEADER, TRIED_HEADER } from './responder';
 import { encodeActionData, encodeRouteData } from './router-data';
 import type { SealedFolder } from './sealed-folder';
 
@@ -389,6 +389,7 @@ function createWorld() {
       const onSignedOut = vi.fn();
       const onSynced = vi.fn();
       const onReachable = vi.fn();
+      const onNoteKept = vi.fn();
       const refreshPages = vi.fn(async () => {
         await app.page.load().catch(() => {});
       });
@@ -424,6 +425,7 @@ function createWorld() {
         isAppPage: (path) => path.startsWith('/library'),
         refreshPages,
         onReachable,
+        onNoteKept,
         onFrameOutdated,
         onStatus: (status) => statuses.push(status),
         onSynced,
@@ -484,70 +486,89 @@ function createWorld() {
         }
       }
 
-      /** The open note. Like the web app, it keeps the highest revision it has seen. */
-      const page = {
-        text: '',
-        revision: 0,
-        /** The editor is open: it keeps its own text, whatever is read. */
-        isEditing: false,
-        /** What page-bridge.ts knows: the data last read, the last save, and all that was sent. */
-        read: { text: '', revision: 0 },
-        saved: { text: '', revision: 0 },
-        sent: [] as { hash: string; revision: number }[],
-        sentOn: (revision: number) =>
-          page.sent
-            .filter((one) => one.revision === revision)
-            .map((one) => one.hash),
-        /** The page is loaded from the start, and knows nothing of before. */
-        reset() {
-          page.isEditing = false;
-          page.revision = 0;
-          page.read = page.saved = { text: '', revision: 0 };
-          page.sent.length = 0;
-        },
-        /** `meanwhile` happens while the data is on its way. */
-        async load(meanwhile = () => {}) {
-          const response = await request(NOTE_DATA);
-          let body = await response.text();
-          meanwhile();
-          const { read, saved } = page;
-          const shown = saved.revision >= read.revision ? saved : read;
-          if (page.isEditing && offline.canKeepEdits() && shown.revision > 0) {
-            const own = page.sentOn(shown.revision);
-            const open = { ...shown, noteId: NOTE, own };
-            body = keepOpenNotes(body, [open], (t) => `hash of ${t}`) ?? body;
-          }
-          const { notes } = decode(body)['routes/library.thread'].data.thread;
-          page.read = { text: notes[0].text, revision: notes[0].revision };
-          if (!page.isEditing) page.text = notes[0].text;
-          page.revision = Math.max(page.revision, notes[0].revision);
-        },
-        async type(text: string) {
-          const base = page.revision;
-          const own = `hash of ${text}`;
-          page.sent = page.sent.filter((one) => one.hash !== own);
-          const earlier = page.sentOn(base).join(',');
-          page.sent.push({ hash: own, revision: base });
-          const response = await request(
-            `/library/t/${THREAD}.data`,
-            {
-              intent: 'note',
-              noteId: NOTE,
-              expectedRevision: String(page.revision),
-              text,
-            },
-            '*/*',
-            { [TRIED_HEADER]: earlier },
-          );
-          const { data } = decode(await response.text());
-          if (data.ok) {
-            page.text = text;
-            page.saved = { text, revision: data.note.revision };
-            page.revision = Math.max(page.revision, data.note.revision);
-          }
-          return data as { ok?: boolean; error?: string };
-        },
+      /** The note, open in a window. Like the web app, it keeps the highest revision it has seen. */
+      const openPage = () => {
+        const page = {
+          text: '',
+          revision: 0,
+          /** The editor is open: it keeps its own text, whatever is read. */
+          isEditing: false,
+          /** What page-bridge.ts knows: the data last read, the last save, and all that was sent. */
+          read: { text: '', revision: 0 },
+          saved: { text: '', revision: 0, over: '' },
+          /** The version the editor began with, or the one saved since. */
+          shown() {
+            const { read, saved } = page;
+            const isNewer =
+              read.revision > saved.revision ||
+              (read.revision === saved.revision && read.text !== saved.over);
+            return isNewer ? read : saved;
+          },
+          sent: [] as { hash: string; revision: number }[],
+          sentOn: (revision: number) =>
+            page.sent
+              .filter((one) => one.revision === revision)
+              .map((one) => one.hash),
+          /** The page is loaded from the start, and knows nothing of before. */
+          reset() {
+            page.isEditing = false;
+            page.revision = 0;
+            page.read = { text: '', revision: 0 };
+            page.saved = { text: '', revision: 0, over: '' };
+            page.sent.length = 0;
+          },
+          /** `meanwhile` happens while the data is on its way. */
+          async load(meanwhile = () => {}) {
+            const response = await request(NOTE_DATA);
+            let body = await response.text();
+            meanwhile();
+            const { text, revision } = page.shown();
+            if (page.isEditing && offline.canKeepEdits() && revision > 0) {
+              const own = page.sentOn(revision);
+              const open = { text, revision, noteId: NOTE, own };
+              body = keepOpenNotes(body, [open], (t) => `hash of ${t}`) ?? body;
+            }
+            const { notes } = decode(body)['routes/library.thread'].data.thread;
+            page.read = { text: notes[0].text, revision: notes[0].revision };
+            if (!page.isEditing) page.text = notes[0].text;
+            page.revision = Math.max(page.revision, notes[0].revision);
+          },
+          async type(text: string) {
+            const base = page.revision;
+            const own = `hash of ${text}`;
+            page.sent = page.sent.filter((one) => one.hash !== own);
+            const earlier = page.sentOn(base).join(',');
+            page.sent.push({ hash: own, revision: base });
+            const response = await request(
+              `/library/t/${THREAD}.data`,
+              {
+                intent: 'note',
+                noteId: NOTE,
+                expectedRevision: String(page.revision),
+                text,
+              },
+              '*/*',
+              {
+                [TRIED_HEADER]: earlier,
+                [FROM_HEADER]: `hash of ${page.shown().text}`,
+              },
+            );
+            const { data } = decode(await response.text());
+            if (data.ok) {
+              page.text = text;
+              page.saved = {
+                text,
+                revision: data.note.revision,
+                over: page.read.text,
+              };
+              page.revision = Math.max(page.revision, data.note.revision);
+            }
+            return data as { ok?: boolean; error?: string };
+          },
+        };
+        return page;
       };
+      const page = openPage();
 
       const app = {
         offline,
@@ -556,10 +577,12 @@ function createWorld() {
         onSynced,
         onSignedOut,
         onReachable,
+        onNoteKept,
         onRefused,
         refreshPages,
         request,
         page,
+        openPage,
         openLibrary: async () =>
           (await request('/library', undefined, 'text/html')).text(),
         async goOffline() {
@@ -1417,6 +1440,106 @@ describe('an editor that stays open', () => {
       await app.offline.close();
     }
   }, 60_000);
+});
+
+describe('several windows', () => {
+  const open = (app: App, path: string) =>
+    app.request(path, undefined, 'text/html');
+
+  it('gives each window the page that it asked for', async () => {
+    const app = await world.ready();
+    await app.goOffline();
+    await open(app, '/library?view=saved');
+    await open(app, `/library/t/${THREAD}`);
+    const { takePendingPath } = app.offline;
+    expect(takePendingPath(['/library'])).toBeUndefined();
+    expect(takePendingPath(['/library?view=saved'])).toBe(
+      '/library?view=saved',
+    );
+    expect(takePendingPath(['/library?view=saved'])).toBeUndefined();
+    expect(takePendingPath()).toBe(`/library/t/${THREAD}`);
+  });
+
+  it('brings a second window up to date that opened from the copy', async () => {
+    const app = await world.ready();
+    // Notesploy is lost and found again while the second window loads.
+    await app.goOffline();
+    await app.openLibrary();
+    await app.goOnline();
+    await pass(10 * SECOND);
+    app.refreshPages.mockClear();
+    app.offline.opened(false);
+    await settle();
+    expect(app.refreshPages).toHaveBeenCalledTimes(1);
+    app.offline.opened(false);
+    await settle();
+    expect(app.refreshPages).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('the same note in two windows', () => {
+  const twoWindows = async () => {
+    const app = await world.ready();
+    const other = app.openPage();
+    await other.load();
+    return { app, other };
+  };
+
+  it('goes on in one window with what was typed in the other', async () => {
+    const { app, other } = await twoWindows();
+    await app.goOffline();
+    await app.page.type('Green tea, hot');
+    // The shell refreshes the other window soon after.
+    await other.load();
+    expect(other.text).toBe('Green tea, hot');
+    await other.type('Green tea, hot and sweet');
+    await app.page.load();
+    await app.page.type('Green tea, hot and sweet, please');
+    expect(world.unsent()).toHaveLength(1);
+    await app.goOnline();
+    await expectAllDone(app);
+    expect(world.server.note.text).toBe('Green tea, hot and sweet, please');
+  });
+
+  it('says that a note was kept, so that the other window can show it', async () => {
+    const { app } = await twoWindows();
+    await app.page.type('Green tea, hot');
+    expect(app.onNoteKept).not.toHaveBeenCalled();
+    await app.goOffline();
+    await app.page.type('Green tea, hot and sweet');
+    expect(app.onNoteKept).toHaveBeenCalledTimes(1);
+  });
+
+  it('never replaces a text unseen, offline', async () => {
+    const { app, other } = await twoWindows();
+    await app.goOffline();
+    other.isEditing = true;
+    await app.page.type('From the first');
+    // Its editor was open the whole time, and keeps its own text.
+    await other.load();
+    await other.type('From the second');
+    await other.type('From the second, too');
+    await app.goOnline();
+    expect(world.server.note.text).toBe('From the first');
+    expect(app.offline.attention()).toMatchObject([
+      { text: 'From the second, too', otherText: 'From the first' },
+    ]);
+  });
+
+  it('nor when the first text has reached the server already', async () => {
+    const { app, other } = await twoWindows();
+    await app.goOffline();
+    other.isEditing = true;
+    await app.page.type('From the first');
+    await app.goOnline();
+    expect(world.server.note.text).toBe('From the first');
+    await other.type('From the second');
+    await settle();
+    expect(world.server.note.text).toBe('From the first');
+    expect(app.offline.attention()).toMatchObject([
+      { text: 'From the second', otherText: 'From the first' },
+    ]);
+  });
 });
 
 describe('a request that gets no useful answer', () => {

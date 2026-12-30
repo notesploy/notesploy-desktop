@@ -8,12 +8,15 @@ import { SHORTCUT_OFF } from './shortcut-setting';
 /** Menu items that Electron names itself. The keys are its own defaults, or what people expect. */
 const ROLES: Record<string, { label: string; mac?: string; other?: string }> = {
   close: { label: 'Close the window', mac: 'Cmd+W', other: 'Ctrl+W' },
-  reload: { label: 'Reload', mac: 'Cmd+R', other: 'Ctrl+R or F5' },
-  resetZoom: { label: 'Normal size' },
-  zoomIn: { label: 'Larger' },
-  zoomOut: { label: 'Smaller' },
   togglefullscreen: { label: 'Full screen', mac: 'Ctrl+Cmd+F', other: 'F11' },
   quit: { label: 'Quit Notesploy', mac: 'Cmd+Q' },
+};
+
+/** Second keys that people know from their browser. In the menu they are hidden, without a name. */
+const ALSO: Record<string, string> = {
+  Reload: 'F5',
+  'Find next': 'F3',
+  'Find previous': 'Shift+F3',
 };
 
 export interface ShortcutListOptions {
@@ -39,7 +42,8 @@ function lineFor(
         : role?.other
       : keysLabel(item.accelerator, platform);
   if (label === undefined || keys === undefined) return undefined;
-  return `${label.replace(/…$/, '')}: ${keys}`;
+  const also = platform === 'darwin' ? undefined : ALSO[label];
+  return `${label.replace(/…$/, '')}: ${keys}${also ? ` or ${also}` : ''}`;
 }
 
 /** One line for each shortcut, for example 'Find in page: Ctrl+F'. */
@@ -55,5 +59,7 @@ export function shortcutLines(options: ShortcutListOptions): string[] {
   return [
     `Quick capture from any app: ${everywhere}`,
     ...items.flatMap((item) => lineFor(item, platform) ?? []),
+    // Not a menu item: the page and Chromium decide what a click does.
+    `Open a link in a new window: ${platform === 'darwin' ? 'Cmd' : 'Ctrl'}+click`,
   ];
 }
