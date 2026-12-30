@@ -107,6 +107,8 @@ const hiddenKey = (
   accelerator: string,
   click: () => void,
 ): MenuItemConstructorOptions => ({
+  // Nobody sees it, but without one Electron refuses the whole menu, and the app does not start.
+  label: accelerator,
   accelerator,
   click,
   visible: false,

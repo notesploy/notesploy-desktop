@@ -232,6 +232,24 @@ describe('buildAppMenuTemplate on macOS', () => {
     ).toBeUndefined();
   });
 
+  it.each(['win32', 'darwin', 'linux'] as const)(
+    'has only items that Electron accepts on %s',
+    (platform) => {
+      const check = (items: Item[]) => {
+        for (const item of items) {
+          expect(
+            item.label !== undefined ||
+              item.role !== undefined ||
+              item.type === 'separator',
+            JSON.stringify(item),
+          ).toBe(true);
+          if (Array.isArray(item.submenu)) check(item.submenu);
+        }
+      };
+      check(buildAppMenuTemplate(appOptions({ platform })));
+    },
+  );
+
   it('adds hidden zoom keys for Shift and the number pad', () => {
     const options = appOptions();
     const view = find(buildAppMenuTemplate(options), { label: 'View' }) as Item;
