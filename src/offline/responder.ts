@@ -71,7 +71,7 @@ export const OFFLINE_MESSAGE =
 export const EDIT_KEPT_MESSAGE =
   'You’re offline. Your change is kept on this computer and will be sent when you’re back online.';
 export const CAPTURE_KEPT_MESSAGE =
-  'You’re offline. This is kept on this computer and will be saved when you’re back online. You can close this.';
+  'Saved on this computer. It goes to your Library when you’re back online. You can close this.';
 export const UNCERTAIN_MESSAGE =
   'The connection was lost. Check whether this was saved before you try again.';
 
@@ -460,7 +460,11 @@ export function createResponder(deps: ResponderDeps) {
     } catch {
       return failedForm(OFFLINE_MESSAGE);
     }
+    // `kept` tells the page that this is good news. Older versions show `error`, and with a
+    // success they would go to a note that is not there.
     return failedForm(CAPTURE_KEPT_MESSAGE, {
+      kept: true,
+      message: CAPTURE_KEPT_MESSAGE,
       sourceUrl: sourceUrl ?? '',
       captureKey: id,
     });

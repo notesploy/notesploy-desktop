@@ -919,6 +919,8 @@ describe('captures made offline', () => {
       // An error answer keeps the form open. "Saved" would send the page to a note that is not there.
       expect(response.status).toBe(503);
       expect(decode(await response.text()).data).toMatchObject({
+        kept: true,
+        message: CAPTURE_KEPT_MESSAGE,
         error: CAPTURE_KEPT_MESSAGE,
         captureKey: 'key-1',
       });
