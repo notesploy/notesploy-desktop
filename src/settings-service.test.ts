@@ -254,6 +254,38 @@ describe('createSettingsService', () => {
     expect(onChange.mock.lastCall?.[0].offlineCopy.updating).toBe(false);
   });
 
+  it('tells once that the update has ended, however often it was asked for', async () => {
+    const onCopyUpdated = vi.fn();
+    const { settings, finish } = setUp({ onCopyUpdated });
+    const all = [
+      settings.run('update-offline-copy'),
+      settings.run('update-offline-copy'),
+    ];
+    finish(false);
+    await Promise.all(all);
+    expect(onCopyUpdated).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it.each([
+    [false, 'You’re offline, and'],
+    [true, 'Can’t reach Notesploy right now, and'],
+  ])(
+    'does not delete the only notes within reach (network up: %s)',
+    async (networkUp, said) => {
+      const { settings, state, status } = setUp();
+      Object.assign(status, { offline: true, networkUp });
+      const change = { name: 'offlineCopy', value: false };
+      expect(await settings.set(change)).toEqual({
+        ok: false,
+        message: expect.stringContaining(said),
+      });
+      expect(state.copy).toBe(true);
+      status.offline = false;
+      expect(await settings.set(change)).toMatchObject({ ok: true });
+      expect(state.copy).toBe(false);
+    },
+  );
+
   it('says why the copy was not updated', async () => {
     const { settings, state, status, finish } = setUp();
     const update = async () => {

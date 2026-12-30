@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   IS_WEB_APP,
+  LEAVE_WITHIN_MS,
   navigateScript,
   NOTHING_TYPED,
   refreshAfterEditingScript,
@@ -152,6 +153,23 @@ describe('page scripts', () => {
       expect(await result).toBe('unsaved');
     });
 
+    it('has the answer of a hidden page in time, whose clock ticks once a second', async () => {
+      vi.useFakeTimers();
+      const real = setTimeout;
+      vi.stubGlobal('setTimeout', (run: () => void, ms = 0) =>
+        // Only what the page waits for. The limit of the app is a round number of seconds, too.
+        real(run, ms >= LEAVE_WITHIN_MS ? ms : Math.ceil(ms / 1_000) * 1_000),
+      );
+      const router = ready({});
+      router.state.fetchers.set('save', { state: 'submitting' });
+      const target = page(router);
+      target.editor.unsaved = Infinity;
+      const result = saveInPage(target);
+      await vi.advanceTimersByTimeAsync(LEAVE_WITHIN_MS);
+      vi.unstubAllGlobals();
+      expect(await result).toBe('unsaved');
+    });
+
     it('cannot save a page that is not the web app’s', async () => {
       const target = page();
       expect(await saveInPage(target)).toBe('saved');
@@ -164,7 +182,7 @@ describe('page scripts', () => {
       const result = saveInPage({
         executeJavaScript: () => new Promise(() => {}),
       });
-      await vi.advanceTimersByTimeAsync(3_000);
+      await vi.advanceTimersByTimeAsync(LEAVE_WITHIN_MS);
       expect(await result).toBe('silent');
     });
 

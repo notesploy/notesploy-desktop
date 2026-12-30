@@ -47,6 +47,10 @@ const RELEASED_MS = 10_000;
 const BESIDE = 32;
 export const SIGNED_OUT =
   'You’re signed out. Sign in to Notesploy, then save this again. Your text stays here.';
+const NOBODY_KNOWN_OFFLINE =
+  'You’re offline, and Notesploy can’t check who is signed in. Your text stays here. Try again when you’re online.';
+const NOBODY_KNOWN =
+  'Notesploy can’t check who is signed in right now. Your text stays here. Try again in a moment.';
 
 export interface CaptureKey {
   type: string;
@@ -145,6 +149,8 @@ export interface CaptureWindowDeps<W extends CaptureWindow> {
   notify(title: string, body: string): void;
   /** Called for every successful capture, once its window is gone. */
   onCaptureSaved?(): void;
+  /** One of these windows is gone, and the app goes on. */
+  onClosed?(): void;
   log(message: string): void;
 }
 
@@ -249,6 +255,9 @@ export function createCaptureWindow<W extends CaptureWindow>(
     else open.window.webContents.send(CAPTURE_SHOW_CHANNEL, show);
   };
   const zoom = () => Math.min(deps.zoom(), LARGEST_ZOOM);
+  /** The share page has a link that was typed by hand. It does not ask before it goes. */
+  const holdsLink = ({ access, typed, path }: Open<W>) =>
+    access === 'page' && typed && path === SHARE_PATH;
 
   /** The window a message comes from. Only the form this process itself has loaded counts. */
   const senderOf = ({ sender, senderFrame }: CaptureEvent) =>
@@ -369,6 +378,12 @@ export function createCaptureWindow<W extends CaptureWindow>(
     if (isQuitting) deps.quit();
   }
 
+  /** The same for the share page, which goes without a word. */
+  async function askForLink(open: Open<W>): Promise<void> {
+    const isClosing = await confirmClose(open);
+    if (isClosing && isAlive(open)) open.window.destroy();
+  }
+
   async function afterSignIn(open: Open<W>): Promise<void> {
     const access = await deps.access();
     if (!isAlive(open) || open.access !== 'sign-in') return;
@@ -394,12 +409,13 @@ export function createCaptureWindow<W extends CaptureWindow>(
     // The session has ended. After the sign-in the same link is offered again.
     if (path === '/login') open.access = 'sign-in';
     if (before !== SHARE_PATH) return;
+    // Saved or cancelled there.
+    if (isNote(path) || path === '/library') open.typed = false;
     if (isNote(path)) {
       open.saves++;
       deps.savedByPage(path);
       open.window.close();
     } else if (path === '/library') {
-      // Cancelled.
       open.window.close();
     }
   }
@@ -462,7 +478,13 @@ export function createCaptureWindow<W extends CaptureWindow>(
 
     window.on('close', (event) => {
       rememberSize(open);
-      if (open.phase !== 'saving' || deps.isQuitting()) return;
+      if (deps.isQuitting()) return;
+      if (holdsLink(open)) {
+        event.preventDefault();
+        void askForLink(open);
+        return;
+      }
+      if (open.phase !== 'saving') return;
       // Gone for the person, but the answer may still be a refusal, and the text is in there.
       event.preventDefault();
       open.inBackground = true;
@@ -472,6 +494,7 @@ export function createCaptureWindow<W extends CaptureWindow>(
       windows = windows.filter((other) => other !== open);
       if (deps.isQuitting()) return;
       for (let count = 0; count < open.saves; count++) deps.onCaptureSaved?.();
+      deps.onClosed?.();
     });
     const contents = window.webContents;
     contents.on('before-input-event', (event, input) =>
@@ -527,7 +550,7 @@ export function createCaptureWindow<W extends CaptureWindow>(
     }
     if (open.access === 'form' && (open.typed || access === 'form')) {
       refill(open, start);
-    } else if (open.access !== access) {
+    } else if (open.access !== access && !holdsLink(open)) {
       open.start = start;
       open.access = access;
       place(open);
@@ -575,8 +598,12 @@ export function createCaptureWindow<W extends CaptureWindow>(
   async function obstacle(): Promise<string | undefined> {
     if (deps.canCapture()) return undefined;
     const access = await deps.access();
-    if (access === 'form') return undefined;
-    return access === 'sign-in' ? SIGNED_OUT : NOT_KEPT;
+    if (access === 'sign-in') return SIGNED_OUT;
+    if (access === 'page') return NOT_KEPT;
+    if (deps.canCapture()) return undefined;
+    return deps.connection() === 'offline'
+      ? NOBODY_KNOWN_OFFLINE
+      : NOBODY_KNOWN;
   }
 
   async function saveFrom(
@@ -675,7 +702,8 @@ export function createCaptureWindow<W extends CaptureWindow>(
           open.typed && open.phase === 'writing' && open.access !== 'sign-in';
         return {
           save: async () => (holdsText() ? 'unsaved' : 'saved'),
-          ask: () => confirmClose(open),
+          // It may have been saved or closed while the user answered for another window.
+          ask: async () => !isAlive(open) || !holdsText() || confirmClose(open),
           release: () => {
             open.releasedUntil = Date.now() + RELEASED_MS;
           },

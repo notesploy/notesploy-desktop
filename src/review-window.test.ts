@@ -444,6 +444,27 @@ describe('changes from outside', () => {
     expect(paint).toHaveBeenCalledExactlyOnceWith(windows[0]);
   });
 
+  it('goes on with the questions after the next sign-in', async () => {
+    const deck = fakeDeck({ a: 'A', b: 'B' });
+    await open(deck);
+    // While nobody is signed in there are no questions, and the status comes several times.
+    deck.items = {};
+    const ids = deck.ids;
+    deck.ids = () => [];
+    review.signedOut(false);
+    const { version } = last();
+    review.signedOut(false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(last()).toMatchObject({
+      version,
+      question: { heading: 'Sign in to Notesploy again' },
+    });
+    deck.ids = ids;
+    review.refresh();
+    await settle();
+    expect(last().question.heading).toBe('About A');
+  });
+
   it('shows no text any more once its owner is signed out', async () => {
     await open(fakeDeck({ a: 'A' }));
     review.signedOut(false);

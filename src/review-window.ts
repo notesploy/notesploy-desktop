@@ -92,6 +92,8 @@ export interface ReviewWindow {
   isFocused(): boolean;
 }
 
+const SIGN_IN_AGAIN = 'Sign in to Notesploy again';
+
 const nothingLeft = (heading: string, detail: string): Question => ({
   heading,
   detail,
@@ -355,7 +357,10 @@ export function createReviewWindow<W extends ReviewBrowserWindow>(
       }
     },
     refresh() {
-      if (window && !busy) void lookAgain();
+      if (!window || busy) return;
+      // Somebody has signed in again.
+      if (question?.heading === SIGN_IN_AGAIN) void goTo(0, '');
+      else void lookAgain();
     },
     refreshTheme() {
       if (!window) return;
@@ -368,6 +373,8 @@ export function createReviewWindow<W extends ReviewBrowserWindow>(
         close();
         return;
       }
+      // Said already. The status comes again and again.
+      if (id === undefined && question?.heading === SIGN_IN_AGAIN) return;
       clearTimeout(goneTimer);
       goneTimer = undefined;
       id = undefined;
@@ -375,7 +382,7 @@ export function createReviewWindow<W extends ReviewBrowserWindow>(
       message = '';
       put(
         nothingLeft(
-          'Sign in to Notesploy again',
+          SIGN_IN_AGAIN,
           'Your changes are safe on this computer. You can decide about them after that.',
         ),
         true,

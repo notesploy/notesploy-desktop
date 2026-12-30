@@ -27,6 +27,8 @@ export interface UpdatesOptions {
   /** Looks for a newer version now. Rejects when there is no answer. */
   lookNow(): Promise<NewestVersion | undefined>;
   openUrl(url: string): void;
+  /** Has every page save, and runs this once the app may end. */
+  leaveFor(restart: () => void): void;
   notify(title: string, body: string, onClick: () => void): void;
   /** What state() returns has changed. */
   onChange(): void;
@@ -87,7 +89,7 @@ export function createUpdates(options: UpdatesOptions) {
 
   function install(): InstallReply {
     if (ready) {
-      autoUpdater.quitAndInstall();
+      options.leaveFor(() => autoUpdater.quitAndInstall());
       return { ok: true };
     }
     if (downloading) {
@@ -111,8 +113,13 @@ export function createUpdates(options: UpdatesOptions) {
         case 'ready':
           return { state: 'ready', version: now.version ?? null };
         case 'available':
-        case 'downloading':
           return { state: 'available', version: now.version };
+        case 'downloading':
+          return {
+            state: 'available',
+            version: now.version,
+            downloading: true,
+          };
         case 'store':
           return { state: 'store', version: null };
         default:

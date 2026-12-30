@@ -62,7 +62,11 @@ export function navigateScript(path: string, waitMs = 5_000): string {
 }
 
 // How long the app waits for that when the page is about to go: to quit, to close or to load again.
-export const LEAVE_WITHIN_MS = 3_000;
+export const LEAVE_WITHIN_MS = 4_000;
+
+// The page has to give up well before that, or its answer comes too late and it counts as hung. The
+// clock of a page that nobody sees ticks only once a second.
+const PAGE_GIVES_UP_MS = LEAVE_WITHIN_MS - 1_500;
 
 // A page without the web app's router has nothing that could save by itself.
 const SAVE_NOW = `(async () => {
@@ -70,7 +74,7 @@ const SAVE_NOW = `(async () => {
   try {
     if (isSaved()) return 'saved';
     if (!router?.state?.fetchers) return 'unsaved';
-    return (await saveAll(${LEAVE_WITHIN_MS - 500})) ? 'saved' : 'unsaved';
+    return (await saveAll(${PAGE_GIVES_UP_MS})) ? 'saved' : 'unsaved';
   } catch {
     return 'unsaved';
   }

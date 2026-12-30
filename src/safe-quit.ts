@@ -37,6 +37,15 @@ export function createSafeQuit(deps: SafeQuitDeps) {
     deps.cancelQuit();
   }
 
+  /** It fails only when the window has gone meanwhile, and then nothing is left to lose. */
+  async function ask(guard: QuitGuard): Promise<boolean> {
+    try {
+      return await guard.ask();
+    } catch {
+      return true;
+    }
+  }
+
   async function mayQuit(): Promise<boolean> {
     // Together, because the user waits for the slowest of them.
     const pages = await Promise.all(
@@ -45,15 +54,19 @@ export function createSafeQuit(deps: SafeQuitDeps) {
         result: await guard.save(),
       })),
     );
+    const unsaved: QuitGuard[] = [];
     for (const { guard, result } of pages) {
       if (result === 'saved') continue;
-      if (result === 'unsaved' && !(await guard.ask())) return false;
-      guard.release();
+      if (result === 'unsaved' && !(await ask(guard))) return false;
+      unsaved.push(guard);
     }
+    // Not before the last answer. A page may go only for a few seconds, and only if all of them do.
+    for (const guard of unsaved) guard.release();
     return true;
   }
 
-  async function saveAndQuit(): Promise<void> {
+  /** `go` ends the app. Anything but app.quit() cannot be stopped any more once it has begun. */
+  async function saveAndQuit(go = deps.quit): Promise<void> {
     if (isSaving) return;
     isSaving = true;
     const may = await mayQuit().finally(() => {
@@ -64,7 +77,7 @@ export function createSafeQuit(deps: SafeQuitDeps) {
       return;
     }
     letGo(deps.quit);
-    deps.quit();
+    go();
   }
 
   return {
@@ -77,6 +90,11 @@ export function createSafeQuit(deps: SafeQuitDeps) {
       }
       event.preventDefault();
       void saveAndQuit();
+    },
+
+    /** For the updater. On Windows it starts a program that opens Notesploy again once it has quit. */
+    leaveFor(action: () => void): void {
+      void saveAndQuit(action);
     },
 
     /**

@@ -153,6 +153,7 @@ function setup() {
     refreshMainWindow: vi.fn(),
     notify: vi.fn(),
     onCaptureSaved: vi.fn(),
+    onClosed: vi.fn(),
     paint: vi.fn(),
     log: vi.fn(),
   };
@@ -459,6 +460,25 @@ describe('saving', () => {
     });
   });
 
+  it.each([
+    ['offline', 'You’re offline, and Notesploy can’t check who is signed in.'],
+    ['online', 'Notesploy can’t check who is signed in right now.'],
+  ] as const)(
+    'keeps the text while nobody can say who is signed in (%s)',
+    async (connection, said) => {
+      const { open, save, world, captured } = setup();
+      const window = await open();
+      Object.assign(world, { canCapture: false, access: 'form', connection });
+      const reply = await save(window, PASSAGE);
+      expect(reply).toEqual({
+        state: 'refused',
+        message: expect.stringContaining(said),
+      });
+      expect(captured).not.toHaveBeenCalled();
+      expect(window.isGone).toBe(false);
+    },
+  );
+
   it('says so when the session has ended meanwhile', async () => {
     const { open, save, world, captured } = setup();
     const window = await open();
@@ -567,6 +587,30 @@ describe('closing', () => {
     await settle();
     expect(window.isGone).toBe(true);
     expect(confirmClose).toHaveBeenCalledOnce();
+  });
+
+  it('does not ask about text that was saved while another window was asked', async () => {
+    const { open, type, saveAs, capture, confirmClose } = setup();
+    const window = await open();
+    await type(window);
+    const [guard] = capture.quitGuards();
+    expect(await guard.save()).toBe('unsaved');
+    await saveAs(window, { state: 'saved', threadId: THREAD });
+    expect(await guard.ask()).toBe(true);
+    window.destroy();
+    expect(await guard.ask()).toBe(true);
+    expect(confirmClose).not.toHaveBeenCalled();
+  });
+
+  it('says that a window is gone, unless the app is quitting', async () => {
+    const { open, world, onClosed } = setup();
+    (await open()).close();
+    expect(onClosed).toHaveBeenCalledOnce();
+    const window = await open();
+    world.isQuitting = true;
+    window.close();
+    expect(window.isGone).toBe(true);
+    expect(onClosed).toHaveBeenCalledOnce();
   });
 
   it('asks again when the quit was called off somewhere else', async () => {
@@ -789,6 +833,36 @@ describe('without protected storage', () => {
     window.press('v', { control: true });
     await press(`${LINK}/b`);
     expect(window.loaded).toHaveLength(1);
+  });
+
+  it('asks before a link that was typed there is lost', async () => {
+    const { window, press, settle, world, confirmClose } = await sharePage();
+    window.press('v', { control: true });
+    window.press('Escape');
+    expect(window.isGone).toBe(false);
+    expect(confirmClose).toHaveBeenCalledOnce();
+    world.answerClose(false);
+    await settle();
+    expect(window.isGone).toBe(false);
+    // Nor does the shortcut replace it, although the form could be shown again.
+    world.canCapture = true;
+    world.access = 'form';
+    await press(`${LINK}/c`);
+    expect(window.loaded).toHaveLength(1);
+    window.close();
+    world.answerClose(true);
+    await settle();
+    expect(window.isGone).toBe(true);
+  });
+
+  it('does not ask once that link is saved or given up', async () => {
+    for (const path of [`/threads/${THREAD}`, '/library']) {
+      const { window, confirmClose } = await sharePage();
+      window.press('v', { control: true });
+      window.moveTo(path);
+      expect(window.isGone).toBe(true);
+      expect(confirmClose).not.toHaveBeenCalled();
+    }
   });
 
   it('gives way to the form when the page does not load', async () => {

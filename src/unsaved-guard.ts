@@ -48,6 +48,7 @@ export interface UnsavedGuardDeps {
     stay(): void;
   };
   now(): number;
+  setTimeout(callback: () => void, ms: number): unknown;
 }
 
 export interface UnsavedGuard {
@@ -78,6 +79,9 @@ export function createUnsavedGuard(deps: UnsavedGuardDeps): UnsavedGuard {
   let savedAt = -Infinity;
   let savedAgain = 0;
   let typedAt = -Infinity;
+  let isWatchingTyping = false;
+  // What the page last said about itself.
+  let isUnsaved = false;
   let saving: Promise<SaveResult> | undefined;
   let asking: Promise<boolean> | undefined;
 
@@ -86,8 +90,10 @@ export function createUnsavedGuard(deps: UnsavedGuardDeps): UnsavedGuard {
     (saving ??= deps
       .save()
       .catch((): SaveResult => 'silent')
-      .finally(() => {
+      .then((result) => {
+        isUnsaved = result === 'unsaved';
         saving = undefined;
+        return result;
       }));
   const ask = () =>
     (asking ??= deps
@@ -133,6 +139,19 @@ export function createUnsavedGuard(deps: UnsavedGuardDeps): UnsavedGuard {
     else quit.stay();
   }
 
+  // The page saves while the user types. Whether that has worked is found out when they rest, so
+  // that it is known if the computer is shut down later.
+  function checkAfterTyping(ms: number): void {
+    isWatchingTyping = true;
+    deps.setTimeout(() => {
+      isWatchingTyping = false;
+      if (window.isDestroyed()) return;
+      const left = typedAt + TYPED_LATELY_MS - now();
+      if (left > 0) checkAfterTyping(left);
+      else if (typedAt > -Infinity) void save();
+    }, ms);
+  }
+
   window.on('close', (event) => {
     closeEvent = event;
   });
@@ -152,10 +171,13 @@ export function createUnsavedGuard(deps: UnsavedGuardDeps): UnsavedGuard {
   page.on('did-navigate', () => {
     newPage();
     typedAt = -Infinity;
+    isUnsaved = false;
   });
   page.on('did-navigate-in-page', newPage);
   page.on('before-input-event', (_event, { type }) => {
-    if (type === 'keyDown') typedAt = now();
+    if (type !== 'keyDown') return;
+    typedAt = now();
+    if (!isWatchingTyping) checkAfterTyping(TYPED_LATELY_MS);
   });
 
   return {
@@ -166,7 +188,8 @@ export function createUnsavedGuard(deps: UnsavedGuardDeps): UnsavedGuard {
       action = { run, until: now() + ACTION_MS };
       run();
     },
-    mayHoldText: () => now() - typedAt < TYPED_LATELY_MS,
+    mayHoldText: () =>
+      isUnsaved || asking !== undefined || now() - typedAt < TYPED_LATELY_MS,
   };
 }
 

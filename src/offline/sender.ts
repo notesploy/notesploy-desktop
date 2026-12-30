@@ -42,6 +42,8 @@ export interface SenderDeps {
   captureSaved?(id: string, threadId: string): void;
   /** The title of a note from the copy, for when the server no longer has it. */
   titleOf?(threadId: string): Promise<string | undefined>;
+  /** Whether this app itself has saved that text last, from any of its windows. */
+  isFromHere?(noteId: string, textHash: string): boolean;
   hash(text: string): string;
   now(): number;
 }
@@ -156,6 +158,7 @@ export function createSender({
   noteSaved,
   captureSaved,
   titleOf,
+  isFromHere,
   hash,
   now,
 }: SenderDeps) {
@@ -250,7 +253,14 @@ export function createSender({
         item.attempted.includes(hash(note.text));
       if (!unchangedByOthers) {
         const title = titleIn(current);
-        await outbox.setAside(id, 'conflict', NOTE_CHANGED, note.text, title);
+        await outbox.setAside(
+          id,
+          'conflict',
+          NOTE_CHANGED,
+          note.text,
+          title,
+          isFromHere?.(item.noteId, hash(note.text)),
+        );
         return undefined;
       }
 
@@ -448,6 +458,33 @@ export function createSender({
   }
 
   /**
+   * The other version may be from another window of this app and still wait here itself. The server
+   * has to get it first. Its old text would look like a third version, and a newer one.
+   */
+  async function sendOtherWindow(
+    id: string,
+    owner: string,
+    cookies: string,
+  ): Promise<Decision | undefined> {
+    const item = outbox.get(id);
+    if (item?.kind !== 'note' || !item.otherWindow || item.owner !== owner) {
+      return undefined;
+    }
+    const other = outbox
+      .items(owner)
+      .find(
+        (one): one is NoteEdit =>
+          one.kind === 'note' &&
+          one.state === 'waiting' &&
+          one.noteId === item.noteId,
+      );
+    if (!other) return undefined;
+    const stopped = await sendNote(other, cookies);
+    if (stopped?.why === 'sign-in') return 'sign-in';
+    return outbox.get(other.id)?.state === 'waiting' ? 'later' : undefined;
+  }
+
+  /**
    * Carries out what the user decided about the two versions they were shown. Until the server has
    * the chosen one, both texts stay where they are, on disk. Then the question and the version that
    * was given up change places in one write (see outbox.settle). Whatever stops this in between,
@@ -458,6 +495,8 @@ export function createSender({
     { owner, cookies }: SenderAccount,
     choice: 'mine' | 'other' | 'both',
   ): Promise<Decision> {
+    const stopped = await sendOtherWindow(id, owner, cookies);
+    if (stopped) return stopped;
     for (let attempt = 0; attempt < 3; attempt++) {
       const item = outbox.get(id);
       // Longer text from the same editor has taken its place.
@@ -499,6 +538,7 @@ export function createSender({
         if (choice !== 'other') {
           await outbox.update<NoteEdit>(id, (draft) => {
             draft.otherText = note.text;
+            draft.isOtherFromHere = isFromHere?.(item.noteId, hash(note.text));
           });
           return 'changed';
         }

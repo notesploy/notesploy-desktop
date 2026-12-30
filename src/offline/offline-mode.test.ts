@@ -1128,12 +1128,14 @@ describe('what quick capture can show', () => {
     expect(app.onSignedIn).not.toHaveBeenCalled();
   });
 
-  it('is the share page while the answer does not come', async () => {
+  it('is still the form while the answer does not come', async () => {
     const app = await world.launch();
     hold(SESSION);
     const access = app.offline.captureAccess();
     await pass(3 * SECOND);
-    expect(await access).toBe('page');
+    // The share page would not load either, and only the form says why.
+    expect(await access).toBe('form');
+    expect(app.offline.canCapture()).toBe(false);
   });
 });
 
@@ -1896,6 +1898,17 @@ describe('a server that fails while changes are sent', () => {
     await settle();
     expect(world.server.note.text).toBe('Oolong');
     await expectAllDone(app);
+  });
+
+  it('does not claim that everything was sent when nobody is signed in any more', async () => {
+    const app = await world.ready();
+    await app.goOffline();
+    await app.page.type('Oolong');
+    world.removeCookie();
+    await app.goOnline();
+    await settle();
+    expect(app.offline.status()).toMatchObject({ waiting: 0, signInToSend: 1 });
+    expect(await app.offline.tryNow(MINUTE)).toBe(false);
   });
 
   it('says when it tries again, and tries at once when asked to', async () => {

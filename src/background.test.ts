@@ -159,10 +159,14 @@ describe('createBackgroundLifecycle', () => {
     const { win, close } = fakeWindow();
     lifecycle.attach(win);
     const event = close();
-    expect(event.preventDefault).not.toHaveBeenCalled();
+    // The window goes with the app, once every page may go. Until then it stays.
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
     expect(win.hide).not.toHaveBeenCalled();
     expect(quit).toHaveBeenCalledTimes(1);
-    expect(lifecycle.isQuitting()).toBe(true);
+    expect(lifecycle.isQuitting()).toBe(false);
+    lifecycle.markQuitting();
+    expect(close().preventDefault).not.toHaveBeenCalled();
+    expect(quit).toHaveBeenCalledTimes(1);
   });
 
   it('quits instead of hiding on Windows when the tray could not be created', () => {
@@ -263,9 +267,39 @@ describe('createBackgroundLifecycle', () => {
     expect(win.hide).toHaveBeenCalledTimes(1);
     expect(quit).not.toHaveBeenCalled();
     keep = false;
-    expect(close().preventDefault).not.toHaveBeenCalled();
+    expect(close().preventDefault).toHaveBeenCalledTimes(1);
     expect(win.hide).toHaveBeenCalledTimes(1);
     expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks again on the next close when the user stayed the first time', () => {
+    const { app, quit } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'win32',
+      app,
+      keepRunning: () => false,
+    });
+    const { win, close } = fakeWindow({ isVisible: () => true });
+    lifecycle.attach(win);
+    close();
+    // Quick capture was closed meanwhile. The main window is still there.
+    lifecycle.otherWindowClosed();
+    expect(quit).toHaveBeenCalledTimes(1);
+    close();
+    expect(quit).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not end an app that was started without its window', () => {
+    const { app, quit } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'win32',
+      app,
+      keepRunning: () => false,
+    });
+    lifecycle.attach(fakeWindow({ isVisible: () => false }).win);
+    // Nobody has closed the main window. Only quick capture was used.
+    lifecycle.otherWindowClosed();
+    expect(quit).not.toHaveBeenCalled();
   });
 
   it('always keeps running on macOS', () => {

@@ -136,7 +136,7 @@ const minePane = (item: NoteEdit, now: number): Pane => ({
 
 const otherPane = (item: NoteEdit): Pane => ({
   label: 'The other version',
-  note: item.otherWindow
+  note: item.isOtherFromHere
     ? 'From another window of Notesploy'
     : 'From another device or a browser',
   text: item.otherText ?? '',
@@ -293,12 +293,13 @@ function outcomeOf(
       const why = isNetworkDown
         ? 'You’re offline.'
         : 'Notesploy can’t be reached right now.';
+      const when = isNetworkDown ? 'when you’re online' : 'in a few minutes';
       return {
         done: false,
         said:
           choice === 'other'
-            ? 'Notesploy could not check the other version. Nothing was changed. Try again when you’re online.'
-            : `${why} ${BOTH_SAFE} Try again when you’re connected.`,
+            ? `${why} Notesploy could not check the other version, so nothing was changed. Try again ${when}.`
+            : `${why} ${BOTH_SAFE} Try again ${when}.`,
       };
     }
     case 'refused':
@@ -355,6 +356,13 @@ export function createChangesDeck({
   const find = (id: string) =>
     offline.attention().find((item) => item.id === id);
 
+  /** What happens now, unless there is no connection to do it with. */
+  function laterOr(said: string): string {
+    const { offline: isOffline, networkUp } = offline.status();
+    if (!isOffline) return said;
+    return `It waits on this computer and is sent when ${networkUp === true ? 'Notesploy can be reached' : 'you’re online'}.`;
+  }
+
   async function remove(item: OutboxItem): Promise<Outcome> {
     const text = item.kind === 'note' ? item.text : captureText(item);
     try {
@@ -391,10 +399,13 @@ export function createChangesDeck({
       }
       case 'again':
         await offline.tryAgain(id);
-        return { done: true, said: 'It is being sent again.' };
+        return { done: true, said: laterOr('It is being sent again.') };
       case 'bookmark':
         await offline.saveAsBookmark(id);
-        return { done: true, said: 'The link is being saved as a bookmark.' };
+        return {
+          done: true,
+          said: laterOr('The link is being saved as a bookmark.'),
+        };
       case 'remove':
         return remove(item);
     }

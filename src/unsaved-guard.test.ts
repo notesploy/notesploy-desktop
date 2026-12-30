@@ -55,6 +55,7 @@ function setup() {
       stay: vi.fn(),
     },
     now: () => Date.now(),
+    setTimeout: (callback: () => void, ms: number) => setTimeout(callback, ms),
   };
   return { ...deps, state, unload, guard: createUnsavedGuard(deps) };
 }
@@ -229,18 +230,56 @@ describe('createUnsavedGuard', () => {
     expect(save.mock.calls.length).toBeLessThan(6);
   });
 
-  it('remembers for a minute that something was typed', () => {
+  it('remembers for a minute that something was typed', async () => {
     const { guard, page } = setup();
     expect(guard.mayHoldText()).toBe(false);
     page.emit('before-input-event', {}, { type: 'keyUp' });
     expect(guard.mayHoldText()).toBe(false);
     page.emit('before-input-event', {}, { type: 'keyDown' });
     expect(guard.mayHoldText()).toBe(true);
-    vi.advanceTimersByTime(TYPED_LATELY_MS);
+    await vi.advanceTimersByTimeAsync(TYPED_LATELY_MS);
     expect(guard.mayHoldText()).toBe(false);
     page.emit('before-input-event', {}, { type: 'keyDown' });
     page.emit('did-navigate');
     expect(guard.mayHoldText()).toBe(false);
+  });
+
+  it('knows for longer that the page could not save', async () => {
+    const { guard, page, save } = setup();
+    save.mockResolvedValue('unsaved');
+    page.emit('before-input-event', {}, { type: 'keyDown' });
+    await vi.advanceTimersByTimeAsync(TYPED_LATELY_MS / 2);
+    page.emit('before-input-event', {}, { type: 'keyDown' });
+    await vi.advanceTimersByTimeAsync(TYPED_LATELY_MS / 2);
+    // Still typing.
+    expect(save).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(TYPED_LATELY_MS / 2);
+    expect(save).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10 * TYPED_LATELY_MS);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(guard.mayHoldText()).toBe(true);
+    save.mockResolvedValue('saved');
+    await guard.save();
+    expect(guard.mayHoldText()).toBe(false);
+  });
+
+  it('counts while its question is open', async () => {
+    const { guard, ask } = setup();
+    let answer: (leave: boolean) => void = () => {};
+    ask.mockImplementation(() => new Promise((resolve) => (answer = resolve)));
+    const asked = guard.ask();
+    expect(guard.mayHoldText()).toBe(true);
+    answer(true);
+    await asked;
+    expect(guard.mayHoldText()).toBe(false);
+  });
+
+  it('does not ask a window that has gone', async () => {
+    const { page, save, state } = setup();
+    page.emit('before-input-event', {}, { type: 'keyDown' });
+    state.open = false;
+    await vi.advanceTimersByTimeAsync(2 * TYPED_LATELY_MS);
+    expect(save).not.toHaveBeenCalled();
   });
 });
 

@@ -43,6 +43,8 @@ export interface NoteEdit extends ItemBase {
   retried?: boolean;
   /** In conflict with a text from another window of this app. */
   otherWindow?: true;
+  /** Whether the other version was written in this app. Only for telling the user where it is from. */
+  isOtherFromHere?: boolean;
   /** The title of the note, once it is known. */
   title?: string;
   /** Which version the user gave up, when the state is 'kept'. Both texts are still here. */
@@ -268,6 +270,7 @@ export function createOutbox({
           item.reason = CHANGED_IN_OTHER_WINDOW;
           item.otherText = other.text;
           item.otherWindow = true;
+          item.isOtherFromHere = true;
           item.setAsideAt = now();
         }
         const last = draft.saves[edit.noteId];
@@ -390,6 +393,7 @@ export function createOutbox({
       reason: string,
       otherText?: string,
       title?: string,
+      isOtherFromHere?: boolean,
     ): Promise<void> {
       return commit((draft) => {
         const item = draft.items.find((candidate) => candidate.id === id);
@@ -401,6 +405,7 @@ export function createOutbox({
         item.id = `${item.id}:${item.queuedAt}`;
         item.otherText = otherText;
         item.title = title ?? item.title;
+        item.isOtherFromHere = isOtherFromHere;
         if (state !== 'conflict') return;
         draft.items = draft.items.filter(
           (other) =>

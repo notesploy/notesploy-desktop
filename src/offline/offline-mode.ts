@@ -399,6 +399,8 @@ export function createOfflineMode(options: OfflineModeOptions) {
     await leaving().finally(() => delivering--);
   }
 
+  // What the pages of this app have saved last, as hashes. Another window may still show older text.
+  const savedByPages = new Map<string, string>();
   const sender = createSender({
     outbox: {
       ...outbox,
@@ -413,6 +415,9 @@ export function createOfflineMode(options: OfflineModeOptions) {
     noteSaved: sync.noteSaved,
     captureSaved: results.saved,
     titleOf: titleInCopy,
+    isFromHere: (noteId, textHash) =>
+      savedByPages.get(noteId) === textHash ||
+      outbox.ownSave(noteId)?.hash === textHash,
     hash,
     now,
   });
@@ -800,7 +805,8 @@ export function createOfflineMode(options: OfflineModeOptions) {
       ];
       await atMost(withinMs, Promise.all(passes));
     }
-    return status().waiting === 0;
+    // Without a sign-in nothing counts as waiting, and nothing has been sent either.
+    return reader !== undefined && status().waiting === 0;
   }
 
   /** The user has chosen between two versions of a note (see sender.ts). */
@@ -1073,6 +1079,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
       noteId: string,
       saved: { text: string; revision: number },
     ): Promise<void> {
+      savedByPages.set(noteId, hash(saved.text));
       const named = noteIdFrom(dataPagePath(pathname) ?? pathname);
       const threadId = await threadOf(noteId, named);
       if (threadId !== undefined) await sync.noteSaved(threadId, noteId, saved);
@@ -1148,7 +1155,9 @@ export function createOfflineMode(options: OfflineModeOptions) {
       ]);
       clearTimeout(timer);
       if (canCapture()) return 'form';
-      return check?.kind === 'signed-out' ? 'sign-in' : 'page';
+      if (check?.kind === 'signed-out') return 'sign-in';
+      // The form can wait for the answer. Without a place for the text there is only the page.
+      return outbox.canStore() ? 'form' : 'page';
     },
 
     /**

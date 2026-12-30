@@ -147,9 +147,41 @@ describe('a note with two versions', () => {
     offline.keepOther = async () => 'unreachable';
     expect(await deck().choose('edit', 'other')).toEqual({
       done: false,
-      said: 'Notesploy could not check the other version. Nothing was changed. Try again when you’re online.',
+      said: 'Notesploy can’t be reached right now. Notesploy could not check the other version, so nothing was changed. Try again in a few minutes.',
     });
   });
+
+  it('says when the other version was written in this app', () => {
+    const [, other] = questionFor(
+      edit({ isOtherFromHere: true }),
+      'Tea',
+      NOW,
+    ).panes;
+    expect(other.note).toBe('From another window of Notesploy');
+  });
+
+  it.each([
+    [false, 'when you’re online'],
+    [true, 'when Notesploy can be reached'],
+  ])(
+    'does not say that something is being sent without a connection (network up: %s)',
+    async (networkUp, when) => {
+      items = [capture()];
+      offline.status = () => ({
+        offline: true,
+        networkUp,
+        waiting: 0,
+        attention: 1,
+      });
+      const said = `It waits on this computer and is sent ${when}.`;
+      for (const choice of ['again', 'bookmark'] as const) {
+        expect(await deck().choose('capture', choice)).toEqual({
+          done: true,
+          said,
+        });
+      }
+    },
+  );
 
   it('knows whether it is the network or Notesploy', async () => {
     items = [edit()];

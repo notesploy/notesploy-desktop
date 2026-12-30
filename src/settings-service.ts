@@ -45,6 +45,8 @@ export interface SettingsServiceOptions {
   recordShortcut(): void;
   reviewChanges(): void;
   quickCapture(): void;
+  /** An update of the offline copy that was asked for here has ended. It can take minutes. */
+  onCopyUpdated?(isUpdated: boolean): void;
   /** Something is not as it was, whoever changed it. */
   onChange(settings: DesktopSettings): void;
 }
@@ -155,9 +157,19 @@ export function createSettingsService(options: SettingsServiceOptions) {
         }
         options.setKeepRunning(change.value);
         return done();
-      case 'offlineCopy':
+      case 'offlineCopy': {
+        const offline = options.offline();
+        const status = offline?.status();
+        const isAllThereIs =
+          status?.offline === true && (offline?.summary().notes ?? 0) > 0;
+        if (!change.value && isAllThereIs) {
+          return refuse(
+            `${status.networkUp === true ? 'Can’t reach Notesploy right now' : 'You’re offline'}, and these notes are the only ones you can open. Delete the copy when you’re connected again.`,
+          );
+        }
         await options.setKeepCopy(change.value);
         return done();
+      }
     }
   }
 
@@ -167,10 +179,16 @@ export function createSettingsService(options: SettingsServiceOptions) {
     if (!offline.keepsCopy()) {
       return refuse('The offline copy is turned off. Turn it on first.');
     }
-    updating ??= offline.updateNow().finally(() => {
-      updating = undefined;
-      changed();
-    });
+    updating ??= offline
+      .updateNow()
+      .finally(() => {
+        updating = undefined;
+        changed();
+      })
+      .then((isUpdated) => {
+        options.onCopyUpdated?.(isUpdated);
+        return isUpdated;
+      });
     changed();
     if (await updating) return done();
     const { offline: isOffline, networkUp } = offline.status();

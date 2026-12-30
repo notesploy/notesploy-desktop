@@ -52,13 +52,24 @@ function setup(options: { local?: boolean; stored?: string } = {}) {
     ServiceWorkerRegistration,
     Notification,
   };
+  class Element {
+    closest = () => ({ getAttribute: () => 'n' });
+  }
+  const inputs: ((event: object) => void)[] = [];
   vi.stubGlobal('window', page);
+  vi.stubGlobal('Element', Element);
   vi.stubGlobal('document', {
-    querySelector: () =>
-      editor.isOpen ? { closest: () => ({ getAttribute: () => 'n' }) } : null,
+    querySelector: () => (editor.isOpen ? new Element() : null),
+    addEventListener: (
+      _name: 'beforeinput',
+      listener: (event: object) => void,
+    ) => inputs.push(listener),
   });
   installPageBridge(bridge);
-  return { page, network, bridge, editor, native };
+  const typeInNote = () => {
+    for (const listener of inputs) listener({ target: new Element() });
+  };
+  return { page, network, bridge, editor, native, typeInNote };
 }
 
 const headersOf = ([input, init]: Parameters<typeof fetch>) =>
@@ -513,6 +524,21 @@ describe('installPageBridge', () => {
       state.loaderData = { 'routes/library.thread': { thread: { notes } } };
       await page.fetch(NOTE, edit('Black tea, cold', '4'));
       expect(from()).toBe(sha256('Black tea'));
+    });
+
+    it('still says so when the last words are saved after the note was left', async () => {
+      const { page, network, typeInNote } = reading('Tea', 4);
+      network.mockImplementation(async () => kept());
+      typeInNote();
+      const { state } = (
+        page as unknown as {
+          __reactRouterDataRouter: { state: { loaderData: object } };
+        }
+      ).__reactRouterDataRouter;
+      state.loaderData = { root: null };
+      await page.fetch(NOTE, edit('Green tea', '4'));
+      const from = headersOf(network.mock.lastCall!).get(FROM_HEADER);
+      expect(from).toBe(createHash('sha256').update('Tea').digest('hex'));
     });
 
     it('counts the one that has just been closed, once', async () => {

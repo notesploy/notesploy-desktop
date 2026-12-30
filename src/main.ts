@@ -504,7 +504,18 @@ function runDesktopApp() {
     },
     loadApp: (url) => {
       const isRetry = new URL(url).pathname === '/login';
-      if (isRetry && captureWindow.retryBrowserSignIn(url)) return;
+      // Every window with the sign-in page waits for this answer, whichever it was started from.
+      const waiting = readingWindows().filter(({ contents }) =>
+        isSignInPage(contents),
+      );
+      for (const own of waiting) own.load(isRetry ? url : own.retryUrl());
+      const isMainWaiting = isSignInPage(appPage());
+      if (isRetry && captureWindow.retryBrowserSignIn(url)) {
+        if (isMainWaiting) mainLoad?.(url);
+        return;
+      }
+      // It is not the main window's failure, so that keeps its page.
+      if (isRetry && waiting.length > 0 && !isMainWaiting) return;
       signInRetry.remember(url);
       const goesOnInCapture = !isRetry && captureWindow.browserSignedIn();
       if (goesOnInCapture && mainWindowRef?.isDestroyed() === false) {
@@ -522,7 +533,7 @@ function runDesktopApp() {
         }
       }
     },
-    isSignInPage: () => isSignInPage(appPage()),
+    isSignInPage: () => appPages().some(isSignInPage),
     log: (message) => {
       if (!app.isPackaged) console.info(message);
     },
@@ -770,9 +781,10 @@ function runDesktopApp() {
     dialogs = createOfflineDialogs({
       offline: {
         ...mode,
-        setKeepCopy: (keep) => {
+        setKeepCopy: async (keep) => {
           rememberKeepCopy(keep);
-          return mode.setKeepCopy(keep);
+          await mode.setKeepCopy(keep);
+          settings.changed();
         },
       },
       ask: async (box) => {
@@ -912,7 +924,8 @@ function runDesktopApp() {
     }
     settings.changed();
     captureWindow.refreshConnection();
-    reviewWindow.refresh();
+    if (status.signInToSend) reviewWindow.signedOut(false);
+    else reviewWindow.refresh();
     attentionNotice.changed();
   }
 
@@ -1154,6 +1167,7 @@ function runDesktopApp() {
       leaveAgain: () => contents.send(LEAVE_AGAIN_CHANNEL),
       quit: safeQuit,
       now: () => Date.now(),
+      setTimeout: (callback, ms) => setTimeout(callback, ms),
     });
     guards.set(window, guard);
     window.on('closed', () => guards.delete(window));
@@ -1642,6 +1656,7 @@ function runDesktopApp() {
     refreshMainWindow: leaveSignInPages,
     notify: showNotification,
     onCaptureSaved: () => loginItemOffer.captured(),
+    onClosed: () => lifecycle.otherWindowClosed(),
     log: (message) => console.error(message),
   });
 
@@ -1725,6 +1740,7 @@ function runDesktopApp() {
     autoUpdater,
     lookNow: () => updateNotice.checkNow(),
     openUrl: (url) => openExternal(url),
+    leaveFor: (restart) => safeQuit.leaveFor(restart),
     notify: showNotification,
     onChange: () => {
       settings.changed();
@@ -1789,6 +1805,9 @@ function runDesktopApp() {
     recordShortcut: () => shortcutWindow.open(),
     reviewChanges: () => void dialogs?.review(),
     quickCapture,
+    onCopyUpdated: (isUpdated) => {
+      if (!focusedAppWindow()) dialogs?.copyUpdated(isUpdated);
+    },
     onChange: (current) => {
       updateTrayMenu();
       for (const { webContents } of BrowserWindow.getAllWindows()) {

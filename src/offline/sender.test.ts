@@ -287,6 +287,8 @@ class Desk {
   sender!: Sender;
   /** Set while a page is open: puts a sent text into the copy, as the app does. */
   noteSaved: SenderDeps['noteSaved'] = async () => {};
+  /** Texts that this app has saved from one of its windows. */
+  readonly fromHere: string[] = [];
   /** What the server has saved, with whether it was still in the outbox by then. */
   readonly captured: [id: string, threadId: string, isListed: boolean][] = [];
   diskFull = false;
@@ -332,6 +334,8 @@ class Desk {
       captureSaved: (id, threadId) =>
         this.captured.push([id, threadId, this.outbox.get(id) !== undefined]),
       titleOf: async () => 'Tea in the copy',
+      isFromHere: (_noteId, textHash) =>
+        this.fromHere.some((text) => hash(text) === textHash),
       hash,
       now,
     });
@@ -1040,6 +1044,84 @@ describe('keepBoth', () => {
     );
     expect(bothVersions('', 'mine')).toBe('mine');
     expect(bothVersions('theirs', ' \n')).toBe('theirs');
+  });
+});
+
+describe('a version from another window that still waits itself', () => {
+  /** Two windows have changed the same text, and nothing has been sent yet. */
+  async function twoWindows(): Promise<string> {
+    await desk.type('window 1');
+    await desk.outbox.putNote({
+      owner: ANNA,
+      threadId: THREAD,
+      noteId: NOTE,
+      baseRevision: 5,
+      text: 'window 2',
+      attempted: [hash('window 2')],
+      from: hash('start'),
+    });
+    expect(desk.conflicts()).toEqual([
+      { mine: 'window 2', theirs: 'window 1' },
+    ]);
+    const item = desk.outbox
+      .items(ANNA)
+      .find(({ state }) => state === 'conflict');
+    return item?.id ?? '';
+  }
+
+  it('is sent first, so that nobody is asked about their old text', async () => {
+    const id = await twoWindows();
+    desk.when(isSave, answers(503));
+    const decide = () => desk.sender.sendAnyway(id, account(ANNA));
+    expect(await decide()).toBe('later');
+    expect(desk.conflicts()).toEqual([
+      { mine: 'window 2', theirs: 'window 1' },
+    ]);
+    expect(await decide()).toBe('done');
+    expect(server.history()).toEqual(['start', 'window 1', 'window 2']);
+    expect(desk.keptTexts()).toEqual(['window 1']);
+    expect(desk.outbox.items(ANNA)).toEqual([]);
+  });
+
+  it('is the one that stays when the user wants that', async () => {
+    const id = await twoWindows();
+    expect(await desk.sender.keepOther(id, account(ANNA))).toBe('done');
+    expect(server.latest().text).toBe('window 1');
+    expect(desk.keptTexts()).toEqual(['window 2']);
+  });
+
+  it('says so when it cannot be sent at all', async () => {
+    const id = await twoWindows();
+    desk.when(isSave, cannotReach);
+    expect(await desk.sender.keepBoth(id, account(ANNA))).toBe('unreachable');
+    expect(desk.conflicts()).toHaveLength(1);
+    expect(desk.waiting()).toHaveLength(1);
+  });
+});
+
+describe('where the other version comes from', () => {
+  const isFromHere = () =>
+    (desk.outbox.items(ANNA)[0] as NoteEdit).isOtherFromHere === true;
+
+  it('is this app when one of its windows has saved it', async () => {
+    desk.fromHere.push('saved here');
+    server.editElsewhere('saved here');
+    await desk.type('mine');
+    await desk.send();
+    expect(desk.conflicts()).toEqual([{ mine: 'mine', theirs: 'saved here' }]);
+    expect(isFromHere()).toBe(true);
+    // A newer version from the phone takes its place.
+    server.editElsewhere('phone');
+    const [{ id }] = desk.outbox.items(ANNA);
+    expect(await desk.sender.sendAnyway(id, account(ANNA))).toBe('changed');
+    expect(isFromHere()).toBe(false);
+  });
+
+  it('is another device otherwise', async () => {
+    server.editElsewhere('phone');
+    await desk.type('mine');
+    await desk.send();
+    expect(isFromHere()).toBe(false);
   });
 });
 

@@ -245,11 +245,25 @@ export function installPageBridge(bridge: PageBridge): void {
     return latest;
   }
 
+  // An editor saves once more when its note is left, and by then the router has forgotten the note.
+  const lastShown = new Map<string, { text: string; revision: number }>();
+  document.addEventListener(
+    'beforeinput',
+    ({ target }) => {
+      const noteId =
+        target instanceof Element &&
+        target.closest('[data-note-id]')?.getAttribute('data-note-id');
+      const shown = noteId ? shownNote(noteId) : undefined;
+      if (noteId && shown) lastShown.set(noteId, shown);
+    },
+    true,
+  );
+
   /** The version of a note that its editor began with, or that this page has saved since. */
   function shownNote(noteId: string) {
     const read = readNote(noteId);
     const own = saved.get(noteId);
-    if (!read || !own) return read ?? own;
+    if (!read || !own) return read ?? own ?? lastShown.get(noteId);
     const isNewer =
       read.revision > own.revision ||
       // What is kept on this computer does not raise the revision, in another window either.

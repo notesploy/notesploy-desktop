@@ -27,6 +27,7 @@ function setUp(overrides: Partial<UpdatesOptions> = {}) {
   });
   const deps = {
     openUrl: vi.fn(),
+    leaveFor: vi.fn<UpdatesOptions['leaveFor']>((restart) => restart()),
     notify: vi.fn<UpdatesOptions['notify']>(),
     onChange: vi.fn(),
   };
@@ -68,7 +69,7 @@ describe('createUpdates', () => {
   });
 
   it('names the version that is ready and restarts only on a click', () => {
-    const { updates, autoUpdater, notify } = setUp();
+    const { updates, autoUpdater, notify, leaveFor } = setUp();
     updates.downloaded('1.0.0');
     expect(updates.state()).toEqual({ state: 'ready', version: '1.0.0' });
     expect(notify.mock.calls[0][0]).toBe('Notesploy 1.0.0 is ready');
@@ -76,6 +77,10 @@ describe('createUpdates', () => {
     // The same one again, an hour later.
     updates.downloaded('1.0.0');
     expect(notify).toHaveBeenCalledTimes(1);
+    leaveFor.mockImplementationOnce(() => {});
+    notify.mock.calls[0][2]();
+    // Not while a page still has something to save.
+    expect(autoUpdater.quitAndInstall).not.toHaveBeenCalled();
     notify.mock.calls[0][2]();
     expect(autoUpdater.quitAndInstall).toHaveBeenCalledTimes(1);
   });
@@ -126,7 +131,11 @@ describe('createUpdates', () => {
     events.emit('update-available');
     expect(await updates.check()).toEqual(downloading);
     expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
-    expect(updates.state()).toEqual({ state: 'available', version: '1.0.0' });
+    expect(updates.state()).toEqual({
+      state: 'available',
+      version: '1.0.0',
+      downloading: true,
+    });
     expect(updates.install()).toEqual({
       ok: false,
       message: expect.stringContaining('still being downloaded'),

@@ -36,6 +36,8 @@ export interface DesktopSettings {
     /** 'store': the Microsoft Store updates this install. */
     state: 'current' | 'available' | 'ready' | 'store';
     version: string | null;
+    /** It is on its way to this computer by itself, so there is nothing to do yet. */
+    downloading?: true;
   };
 }
 

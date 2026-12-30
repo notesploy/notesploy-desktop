@@ -394,6 +394,50 @@ describe('the status in the page', () => {
     expect(other.decks).toHaveLength(1);
   });
 
+  it('asks for the sign-in when that is why nothing could be sent', async () => {
+    const { dialogs, boxes, status } = setup(['Try now'], [], {
+      tryNow: vi.fn(async () => {
+        Object.assign(status, {
+          waiting: 0,
+          nextTryAt: undefined,
+          signInToSend: 2,
+        });
+        return false;
+      }),
+    });
+    Object.assign(status, { waiting: 2, nextTryAt: NOW + MINUTE });
+    await dialogs.review();
+    expect(boxes).toHaveLength(2);
+    expect(boxes[1]).toMatchObject({
+      message: '2 changes have not been sent yet',
+      detail:
+        'They are safe and encrypted on this computer. Sign in to the same account to send them.',
+    });
+  });
+
+  it('does not blame the network when only Notesploy is out of reach', async () => {
+    const { dialogs, boxes, status } = setup([], [conflict]);
+    Object.assign(status, { offline: true, networkUp: true });
+    await dialogs.review();
+    expect(boxes[0].message).toBe('Can’t reach Notesploy');
+    expect(boxes[0].detail).toContain(
+      'You can choose between the two versions when Notesploy can be reached.',
+    );
+  });
+
+  it('tells about an update from the Settings page that ended out of sight', () => {
+    const { dialogs, notify } = setup([]);
+    dialogs.copyUpdated(true);
+    dialogs.copyUpdated(false);
+    expect(notify.mock.calls).toEqual([
+      ['The offline copy is up to date', '12 notes are ready to read offline.'],
+      [
+        'The offline copy could not be fully updated',
+        'Notesploy will try again by itself.',
+      ],
+    ]);
+  });
+
   it('tells when something is tried again, and can do it now', async () => {
     const tryNow = vi.fn(async () => false);
     const { dialogs, boxes, status } = setup(['Try now', 'Try now'], [], {
@@ -558,7 +602,7 @@ describe('changes that need a decision', () => {
     expect(offline.giveUp).not.toHaveBeenCalled();
     expect(copyText).not.toHaveBeenCalled();
     expect(boxes[1].detail).toContain(
-      'Notesploy could not check the other version. Nothing was changed.',
+      'Notesploy could not check the other version, so nothing was changed.',
     );
     expect(boxes[1].buttons).toContain('Keep mine');
   });

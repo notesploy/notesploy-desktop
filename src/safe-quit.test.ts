@@ -119,6 +119,52 @@ describe('createSafeQuit', () => {
     expect(silent.ask).not.toHaveBeenCalled();
   });
 
+  it('lets no page go before every question is answered', async () => {
+    const first = guard('unsaved', true);
+    const second = guard('unsaved');
+    const { app } = setup(first, second);
+    app.quit();
+    await settle();
+    // The user stays because of the second. The text of the first has to be asked about again.
+    expect(second.ask).toHaveBeenCalledTimes(1);
+    expect(app.hasQuit).toBe(false);
+    expect(first.release).not.toHaveBeenCalled();
+  });
+
+  it('quits when a window disappears during its question', async () => {
+    const page = guard('unsaved');
+    page.ask.mockRejectedValue(new Error('Object has been destroyed'));
+    const { app } = setup(page);
+    app.quit();
+    await settle();
+    expect(app.hasQuit).toBe(true);
+  });
+
+  it('restarts for an update only after every page has saved', async () => {
+    const page = guard();
+    const restart = vi.fn();
+    const { app, safeQuit, isQuitting } = setup(page);
+    safeQuit.leaveFor(restart);
+    expect(restart).not.toHaveBeenCalled();
+    await settle();
+    expect(page.save).toHaveBeenCalledTimes(1);
+    expect(restart).toHaveBeenCalledTimes(1);
+    expect(isQuitting()).toBe(true);
+    // What the updater does then.
+    app.quit();
+    expect(app.hasQuit).toBe(true);
+    expect(page.save).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not restart for an update when the user stays with unsaved text', async () => {
+    const restart = vi.fn();
+    const { safeQuit, isQuitting } = setup(guard('unsaved'));
+    safeQuit.leaveFor(restart);
+    await settle();
+    expect(restart).not.toHaveBeenCalled();
+    expect(isQuitting()).toBe(false);
+  });
+
   it('goes on after a page had more to save', async () => {
     const { app, safeQuit } = setup(guard());
     app.quit();

@@ -209,14 +209,21 @@ export function createOfflineDialogs(deps: OfflineDialogDeps) {
     return waiting + attention;
   };
 
+  /** After "when". A network without Notesploy at the other end is not the user's to mend. */
+  const connectedAgain = () =>
+    offline.status().networkUp === true
+      ? 'Notesploy can be reached'
+      : 'you’re connected';
+
   /** What to know about changes that need a decision, while there is no connection. */
   function attentionOffline(): string[] {
     const all = offline.attention();
     if (all.length === 0) return [];
+    const connected = connectedAgain();
     return [
       all.some((item) => item.state === 'conflict')
-        ? 'You can choose between the two versions when you’re connected. Both are safe on this computer.'
-        : `${changes(all.length)} ${all.length === 1 ? 'needs' : 'need'} your attention when you’re connected. Your text is safe on this computer.`,
+        ? `You can choose between the two versions when ${connected}. Both are safe on this computer.`
+        : `${changes(all.length)} ${all.length === 1 ? 'needs' : 'need'} your attention when ${connected}. Your text is safe on this computer.`,
     ];
   }
 
@@ -225,7 +232,7 @@ export function createOfflineDialogs(deps: OfflineDialogDeps) {
     const { waiting, networkUp } = offline.status();
     const { notes } = offline.summary();
     const isUp = networkUp === true;
-    const connected = isUp ? 'Notesploy can be reached' : 'you’re connected';
+    const connected = connectedAgain();
     const lines = [
       notes > 0
         ? `You can read and edit ${notes === 1 ? '1 note' : `${notes} notes`}.`
@@ -251,6 +258,14 @@ export function createOfflineDialogs(deps: OfflineDialogDeps) {
     }
   }
 
+  function tellToSignIn(count: number): Promise<void> {
+    const isOne = count === 1;
+    return tell(
+      `${changes(count)} ${isOne ? 'has' : 'have'} not been sent yet`,
+      `${isOne ? 'It is' : 'They are'} safe and encrypted on this computer. Sign in to the same account to send ${isOne ? 'it' : 'them'}.`,
+    );
+  }
+
   /** The server had a problem with something, and the next try is a while away. */
   async function showPaused(): Promise<void> {
     for (;;) {
@@ -269,6 +284,8 @@ export function createOfflineDialogs(deps: OfflineDialogDeps) {
           isOne ? 'Your change has been sent' : 'Your changes have been sent',
         );
       }
+      const { signInToSend = 0 } = offline.status();
+      if (signInToSend > 0) return tellToSignIn(signInToSend);
     }
   }
 
@@ -392,21 +409,26 @@ export function createOfflineDialogs(deps: OfflineDialogDeps) {
             ? 'The offline copy can’t be updated while Notesploy can’t be reached'
             : 'The offline copy can’t be updated while you’re offline',
           syncedAt === undefined
-            ? 'Notesploy will do it when you’re connected again.'
+            ? `That happens by itself when ${connectedAgain()}.`
             : `It was ${lastUpdated(syncedAt)}`,
         );
       }
     }
-    const isUpdated = await offline.updateNow();
+    await report(...updateResult(await offline.updateNow()));
+  }
+
+  function updateResult(isUpdated: boolean): [message: string, detail: string] {
+    if (!isUpdated) {
+      return [
+        'The offline copy could not be fully updated',
+        'Notesploy will try again by itself.',
+      ];
+    }
     const { notes } = offline.summary();
-    await report(
-      isUpdated
-        ? 'The offline copy is up to date'
-        : 'The offline copy could not be fully updated',
-      isUpdated
-        ? `${notes} ${notes === 1 ? 'note is' : 'notes are'} ready to read offline.`
-        : 'Notesploy will try again by itself.',
-    );
+    return [
+      'The offline copy is up to date',
+      `${notes} ${notes === 1 ? 'note is' : 'notes are'} ready to read offline.`,
+    ];
   }
 
   /** The other dialogs must not have to wait for an update. */
@@ -421,13 +443,7 @@ export function createOfflineDialogs(deps: OfflineDialogDeps) {
   function reviewDialog(): () => Promise<void> {
     const status = offline.status();
     const { signInToSend = 0 } = status;
-    if (signInToSend > 0) {
-      return () =>
-        tell(
-          `${changes(signInToSend)} ${signInToSend === 1 ? 'has' : 'have'} not been sent yet`,
-          `${signInToSend === 1 ? 'It is' : 'They are'} safe and encrypted on this computer. Sign in to the same account to send ${signInToSend === 1 ? 'it' : 'them'}.`,
-        );
-    }
+    if (signInToSend > 0) return () => tellToSignIn(signInToSend);
     if (status.offline) return showOffline;
     if (status.attention > 0) return reviewChanges;
     if (status.nextTryAt !== undefined) return showPaused;
@@ -458,6 +474,9 @@ export function createOfflineDialogs(deps: OfflineDialogDeps) {
     review: () => show(() => reviewDialog()()),
     /** Also for a button outside these dialogs. Resolves when the result has been reported. */
     update,
+    /** An update that was started on the Settings page has ended, and nobody is looking at it. */
+    copyUpdated: (isUpdated: boolean) =>
+      deps.notify(...updateResult(isUpdated)),
     /** The page asked for something that needs a connection. */
     needsConnection: () =>
       once(() => tell(messageFor(OFFLINE_MESSAGE, offline.status().networkUp))),
