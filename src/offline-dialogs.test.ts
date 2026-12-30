@@ -90,6 +90,17 @@ describe('the offline copy dialog', () => {
     expect(boxes[0].detail).toContain('Last updated 5 min ago.');
   });
 
+  it.each([
+    [1, '1 change is waiting to be sent. It is sent while'],
+    [2, '2 changes are waiting to be sent. They are sent while'],
+  ])('says when %i waiting changes are sent', async (waiting, text) => {
+    const { dialogs, boxes } = setup([], [], {
+      status: () => ({ offline: true, waiting, attention: 0 }),
+    });
+    await dialogs.showCopy();
+    expect(boxes[0].detail).toContain(`${text} Notesploy is running.`);
+  });
+
   it('turns the copy off only when asked to', async () => {
     const { dialogs, offline } = setup(['Done', 'Turn off and delete']);
     await dialogs.showCopy();

@@ -129,13 +129,13 @@ describe('attachDownloadHandler', () => {
     );
   });
 
-  it('says Download stopped when the transfer is interrupted', () => {
+  it('says what to do when the transfer is interrupted', () => {
     const { options, fire } = setup();
     const { finish } = fire(`${ORIGIN}/export/x.pdf`, 'x.pdf');
     finish('interrupted');
     expect(options.showNotification).toHaveBeenCalledWith({
-      title: 'Download stopped',
-      body: 'x.pdf',
+      title: 'Download didn’t finish',
+      body: 'x.pdf. Check your connection, then download it again.',
     });
   });
 
