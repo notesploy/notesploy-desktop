@@ -78,6 +78,12 @@ export interface OfflineStatus {
   waiting: number;
   /** Changes that need a decision. */
   attention: number;
+  /** The system's view of the network. With `offline`, it tells whose fault it is. */
+  networkUp?: boolean;
+  /** An update of the copy that the user asked for is running. */
+  updating?: boolean;
+  /** When the next try is, if everything that waits has been put off. */
+  nextTryAt?: number;
 }
 
 export interface OfflineModeOptions {
