@@ -1,3 +1,4 @@
+import { SITE_ROOT_MESSAGE } from '../capture-input';
 import {
   addAttempts,
   type Capture,
@@ -36,6 +37,8 @@ export interface SenderDeps {
     noteId: string,
     saved: { text: string; revision: number },
   ): Promise<void>;
+  /** The server has this capture now. Called before it leaves the outbox. */
+  captureSaved?(id: string, threadId: string): void;
   hash(text: string): string;
   now(): number;
 }
@@ -100,6 +103,7 @@ export function createSender({
   outbox,
   request,
   noteSaved,
+  captureSaved,
   hash,
   now,
 }: SenderDeps) {
@@ -303,6 +307,7 @@ export function createSender({
       (answer.status === 201 || answer.status === 202) &&
       typeof threadId === 'string'
     ) {
+      captureSaved?.(item.id, threadId);
       await outbox.remove(item.id);
       if (item.spaceId) {
         // The note is saved either way. Its Space can be set by hand if this fails.
@@ -341,7 +346,9 @@ export function createSender({
       await postpone(item.id, answer);
       return undefined;
     }
-    await outbox.setAside(item.id, 'refused', NOT_ACCEPTED);
+    const reason =
+      code === 'INVALID_SOURCE_URL' ? SITE_ROOT_MESSAGE : NOT_ACCEPTED;
+    await outbox.setAside(item.id, 'refused', reason);
     return undefined;
   }
 

@@ -15,8 +15,11 @@ export const SHARE_VALUE_LIMIT = 5900;
 // oxlint-disable-next-line no-control-regex -- control characters are the point of this check
 const NOT_A_SINGLE_URL = /[\s\x00-\x1f\x7f\\]/;
 
-export function singleHttpUrl(text: string): string | undefined {
-  if (text.length === 0 || text.length > SHARE_URL_LIMIT) return undefined;
+export function singleHttpUrl(
+  text: string,
+  limit = SHARE_URL_LIMIT,
+): string | undefined {
+  if (text.length === 0 || text.length > limit) return undefined;
   if (NOT_A_SINGLE_URL.test(text)) return undefined;
   const parsed = URL.parse(text);
   if (
@@ -27,8 +30,11 @@ export function singleHttpUrl(text: string): string | undefined {
   }
   // Same rule as isSafeExternalUrl: a link with user:password@ is not offered as a link.
   if (parsed.username !== '' || parsed.password !== '') return undefined;
-  if (parsed.href.length > SHARE_URL_LIMIT) return undefined;
-  if (encodeURIComponent(parsed.href).length > SHARE_VALUE_LIMIT) {
+  if (parsed.href.length > limit) return undefined;
+  if (
+    limit === SHARE_URL_LIMIT &&
+    encodeURIComponent(parsed.href).length > SHARE_VALUE_LIMIT
+  ) {
     return undefined;
   }
   return parsed.href;

@@ -10,6 +10,7 @@ import { keepOpenNotes } from './open-notes';
 import { KEPT_HEADER, TRIED_HEADER } from './responder';
 import { encodeActionData, encodeRouteData } from './router-data';
 import type { SealedFolder } from './sealed-folder';
+import { OUT_OF_NOTES } from './sender';
 
 const APP = 'https://app.notesploy.com';
 const COOKIE = '__Host-notesploy-session';
@@ -388,7 +389,8 @@ function createWorld() {
       const onRefused = vi.fn();
       const onSignedOut = vi.fn();
       const onReachable = vi.fn();
-      const refreshPages = vi.fn(async () => {
+      const onSignedIn = vi.fn();
+      const refreshPages = vi.fn(async (_after?: 'capture') => {
         await app.page.load().catch(() => {});
       });
       const offline = createOfflineMode({
@@ -423,6 +425,7 @@ function createWorld() {
         isAppPage: (path) => path.startsWith('/library'),
         refreshPages,
         onReachable,
+        onSignedIn,
         onFrameOutdated,
         onStatus: (status) => statuses.push(status),
         onSignedOut,
@@ -552,6 +555,7 @@ function createWorld() {
         statuses,
         onFrameOutdated,
         onSignedOut,
+        onSignedIn,
         onReachable,
         onRefused,
         refreshPages,
@@ -569,8 +573,8 @@ function createWorld() {
           offline.checkConnection();
           await settle();
         },
-        captureLink: () =>
-          offline.capture({ mode: 'note', body: { sourceUrl: LINK } }),
+        captureLink: (isOpen?: () => boolean) =>
+          offline.capture({ mode: 'note', body: { sourceUrl: LINK } }, isOpen),
       };
       await offline.open();
       apps.push(app);
@@ -945,8 +949,8 @@ describe('captures', () => {
   it('are sent right away while online, and sent again after a fault', async () => {
     const app = await world.ready();
     refuse(SAVE, 2, unavailable);
-    await app.captureLink();
-    await settle();
+    expect(await app.captureLink()).toEqual({ state: 'waiting' });
+    expect(app.offline.status().waiting).toBe(1);
     expect(world.server.captures).toEqual([]);
     await pass(10 * MINUTE);
     expect(world.server.captures).toHaveLength(1);
@@ -1000,13 +1004,103 @@ describe('captures', () => {
   it('do not wait long when another one is on its way', async () => {
     const app = await world.ready();
     const slow = hold(SAVE);
-    await app.captureLink();
+    const first = app.captureLink();
     await settle();
-    await app.captureLink();
+    const second = app.captureLink();
     await settle();
     slow.release();
     await pass(2 * MINUTE);
     expect(world.server.captures).toHaveLength(2);
+    expect(await first).toEqual({ state: 'saved', threadId: 'x' });
+    expect(await second).toEqual({ state: 'saved', threadId: 'x' });
+  });
+
+  it('tell their window what became of them, and nobody else', async () => {
+    const app = await world.ready();
+    app.statuses.length = 0;
+    expect(await app.captureLink()).toEqual({ state: 'saved', threadId: 'x' });
+    await settle();
+    // No "Sending 1 change…" and no "1 change needs your attention" beside it.
+    expect(app.statuses).toEqual([]);
+    expect(app.refreshPages).toHaveBeenLastCalledWith('capture');
+
+    await app.goOffline();
+    expect(await app.captureLink()).toEqual({ state: 'waiting' });
+    expect(app.offline.status().waiting).toBe(1);
+  });
+
+  it('go back to their window when the server refuses them', async () => {
+    const app = await world.ready();
+    const limit = () => json({ error: { code: 'USAGE_LIMIT_EXCEEDED' } }, 429);
+    refuse(SAVE, 1, limit);
+    app.statuses.length = 0;
+    expect(await app.captureLink()).toEqual({
+      state: 'refused',
+      reason: OUT_OF_NOTES,
+    });
+    expect(world.unsent()).toEqual([]);
+    expect(app.offline.attention()).toEqual([]);
+    expect(app.statuses).toEqual([]);
+
+    // Without a window, the user finds it with the changes that need attention.
+    refuse(SAVE, 1, limit);
+    await app.captureLink(() => false);
+    expect(app.offline.attention()).toMatchObject([{ reason: OUT_OF_NOTES }]);
+    expect(app.offline.status().attention).toBe(1);
+  });
+
+  it('wait on this computer when the server takes too long', async () => {
+    const app = await world.ready();
+    const slow = hold(SAVE);
+    const result = app.captureLink();
+    await pass(9 * SECOND);
+    expect(app.offline.status().waiting).toBe(0);
+    await pass(2 * SECOND);
+    expect(await result).toEqual({ state: 'waiting' });
+    expect(app.offline.status().waiting).toBe(1);
+    slow.release();
+    await expectAllDone(app);
+    expect(world.server.captures).toHaveLength(1);
+  });
+
+  it('wait on this computer when the connection turns out to be gone', async () => {
+    const app = await world.ready();
+    world.server.up = false;
+    expect(await app.captureLink()).toEqual({ state: 'waiting' });
+    expect(app.offline.status()).toMatchObject({ offline: true, waiting: 1 });
+  });
+});
+
+describe('what quick capture can show', () => {
+  it('is the form while it is known who is signed in', async () => {
+    const app = await world.ready();
+    expect(await app.offline.captureAccess()).toBe('form');
+  });
+
+  it('is found out when the app has only just started', async () => {
+    const app = await world.launch();
+    expect(app.offline.canCapture()).toBe(false);
+    expect(await app.offline.captureAccess()).toBe('form');
+    expect(app.onSignedIn).toHaveBeenCalledOnce();
+  });
+
+  it('is the sign-in page for somebody who is signed out', async () => {
+    world.removeCookie();
+    const app = await world.launch();
+    expect(await app.offline.captureAccess()).toBe('sign-in');
+    world.server.sessions.delete('anna-2');
+    world.signIn('anna-2');
+    await settle();
+    expect(await app.offline.captureAccess()).toBe('sign-in');
+    expect(app.onSignedIn).not.toHaveBeenCalled();
+  });
+
+  it('is the share page while the answer does not come', async () => {
+    const app = await world.launch();
+    hold(SESSION);
+    const access = app.offline.captureAccess();
+    await pass(3 * SECOND);
+    expect(await access).toBe('page');
   });
 });
 

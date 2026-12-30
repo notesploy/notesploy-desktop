@@ -78,6 +78,7 @@ const REFRESH = `
     if (!isSaved()) await saveAll(${SAVE_WITHIN_MS});
     if (isEditing()) return refreshLater();
     age();
+    if (keepsLists && document.querySelector('[data-loses-pages]')) return;
     await router.revalidate();
     // Opened while the data was on its way, so the editor does not show it (open-notes.ts).
     if (isEditing()) refreshLater();
@@ -88,10 +89,14 @@ const REFRESH = `
  * Reads the page's data again without losing what the user is doing. An open editor would not
  * show it. So while someone is editing, this only leaves word to do it once they have finished.
  */
-export function refreshScript(waitMs = 5_000): string {
+export function refreshScript({
+  waitMs = 5_000,
+  /** A list that was made longer by scrolling would jump back to its start, so it stays. */
+  keepsLists = false,
+} = {}): string {
   return withRouter(
     waitMs,
-    `${SAVED}${REFRESH}
+    `const keepsLists = ${keepsLists};${SAVED}${REFRESH}
     if (isEditing()) {
       age();
       refreshLater();
@@ -106,7 +111,7 @@ export function refreshScript(waitMs = 5_000): string {
 export function refreshAfterEditingScript(waitMs = 5_000): string {
   return withRouter(
     waitMs,
-    `${SAVED}${REFRESH}
+    `const keepsLists = false;${SAVED}${REFRESH}
     if (isEditing()) refreshLater();
     return true;`,
   );

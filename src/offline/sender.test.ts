@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { SITE_ROOT_MESSAGE } from '../capture-input';
 import { NOTE_ROUTE, noteKey } from './copy-keys';
 import { createLocalCopy } from './local-copy';
 import {
@@ -284,6 +285,8 @@ class Desk {
   sender!: Sender;
   /** Set while a page is open: puts a sent text into the copy, as the app does. */
   noteSaved: SenderDeps['noteSaved'] = async () => {};
+  /** What the server has saved, with whether it was still in the outbox by then. */
+  readonly captured: [id: string, threadId: string, isListed: boolean][] = [];
   diskFull = false;
   /** The app is killed at this step. A step is a request or a write, before or after it is done. */
   stopAt = Infinity;
@@ -324,6 +327,8 @@ class Desk {
       outbox: this.outbox,
       request: (details) => this.request(details),
       noteSaved: (...saved) => this.noteSaved(...saved),
+      captureSaved: (id, threadId) =>
+        this.captured.push([id, threadId, this.outbox.get(id) !== undefined]),
       hash,
       now,
     });
@@ -1124,6 +1129,19 @@ describe('captures', () => {
     expect(await desk.send()).toBeUndefined();
     expect(desk.aside()).toEqual([[LINK, OUT_OF_NOTES]]);
     expect(server.count(`${LINK}/2`)).toBe(1);
+  });
+
+  it('says which note a capture has become, before it leaves the list', async () => {
+    await desk.keep('key-1');
+    await desk.send();
+    expect(desk.captured).toEqual([['key-1', expect.any(String), true]]);
+  });
+
+  it('says what is wrong with a link that is no page', async () => {
+    await desk.keep('key-1');
+    desk.when(isCapture, answers(400, 'INVALID_SOURCE_URL'));
+    await desk.send();
+    expect(desk.aside()).toEqual([[LINK, SITE_ROOT_MESSAGE]]);
   });
 
   it('lets one capture with server faults wait, longer each time, and sends the rest', async () => {

@@ -28,8 +28,12 @@ function page(router?: object) {
       return false;
     },
   };
+  const list = { isLong: false };
   const document = {
-    querySelector: () => (editor.isOpen ? {} : null),
+    querySelector: (selector: string) =>
+      (selector === '[data-loses-pages]' ? list.isLong : editor.isOpen)
+        ? {}
+        : null,
     querySelectorAll: () => [] as object[],
     activeElement: { blur: editor.blur },
   };
@@ -37,6 +41,7 @@ function page(router?: object) {
     window,
     document,
     editor,
+    list,
     events,
     executeJavaScript: async (code: string): Promise<unknown> =>
       new Function('window', 'document', `return ${code}`)(window, document),
@@ -119,6 +124,22 @@ describe('page scripts', () => {
       });
       expect(await runInPage(target, refreshScript())).toBe(true);
       expect(target.events).toEqual(['beforeunload', 'focus', 'read']);
+    });
+
+    it('can leave a list alone that the user has scrolled far into', async () => {
+      const { revalidate, target } = setup();
+      const script = refreshScript({ keepsLists: true });
+      target.list.isLong = true;
+      expect(await runInPage(target, script)).toBe(true);
+      expect(revalidate).not.toHaveBeenCalled();
+      // The web app still hears that it is out of date.
+      expect(target.events).toContain('focus');
+      await runInPage(target, refreshScript());
+      expect(revalidate).toHaveBeenCalledTimes(1);
+
+      target.list.isLong = false;
+      await runInPage(target, script);
+      expect(revalidate).toHaveBeenCalledTimes(2);
     });
 
     it('is made again when the editor was opened while the data was on its way', async () => {

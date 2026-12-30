@@ -6,6 +6,11 @@ import {
   type CookieLike,
 } from './account';
 import {
+  createCaptureResults,
+  type CaptureAccess,
+  type CaptureResult,
+} from './capture-results';
+import {
   createConnection,
   PATIENT_PROBE_MS,
   QUICK_PROBE_MS,
@@ -101,8 +106,11 @@ export interface OfflineModeOptions {
   isAppPage(pathname: string): boolean;
   /** Whether someone may be looking at the app. */
   isInUse(): boolean;
-  /** Reloads the data of the open page. Resolves when it has it, or will get it by itself. */
-  refreshPages(): Promise<void>;
+  /**
+   * Reloads the data of the open page. Resolves when it has it, or will get it by itself. After a
+   * capture only a list can be out of date, and one the user has scrolled far into can wait.
+   */
+  refreshPages(after?: 'capture'): Promise<void>;
   /** Notesploy can be reached again. */
   onReachable(): void;
   /**
@@ -115,6 +123,8 @@ export interface OfflineModeOptions {
   onStatus(status: OfflineStatus): void;
   /** The copy was deleted because the account signed out or changed. */
   onSignedOut(): void;
+  /** It is known who is signed in now. */
+  onSignedIn?(): void;
   /** Whether the user wants a copy. Without one, unsent changes are still kept. */
   keepCopy: boolean;
   log(message: string): void;
@@ -142,6 +152,8 @@ const SYNC_AFTER_CHANGE_MS = 20_000;
 const SYNC_AFTER_SETTINGS_MS = 1_000;
 // Until the app can open without a connection, a run that failed is not left for long.
 const SYNC_UNTIL_USABLE_MS = 60_000;
+// Somebody has pressed the shortcut for quick capture and waits for its window.
+const ACCESS_WITHIN_MS = 2_000;
 
 type Mode = 'online' | ResponderMode;
 
@@ -212,6 +224,13 @@ export function createOfflineMode(options: OfflineModeOptions) {
     openFolder: options.openOutboxFolder,
     hash,
     now,
+    onChange: () => {
+      results.changed();
+      reportStatus();
+    },
+  });
+  const results = createCaptureResults({
+    outbox,
     onChange: () => reportStatus(),
   });
 
@@ -322,6 +341,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
     outbox,
     request,
     noteSaved: sync.noteSaved,
+    captureSaved: results.saved,
     hash,
     now,
   });
@@ -445,7 +465,8 @@ export function createOfflineMode(options: OfflineModeOptions) {
   }
 
   function status(): OfflineStatus {
-    const all = items();
+    // The window of a capture still says itself what becomes of it.
+    const all = items().filter(({ id }) => !results.isFollowed(id));
     const waiting = all.filter((item) => item.state === 'waiting').length;
     return {
       offline: mode === 'offline',
@@ -490,8 +511,10 @@ export function createOfflineMode(options: OfflineModeOptions) {
       if (owner && owner.id !== check.owner.id) await forget();
       await copy.setOwner(check.owner);
       if (started !== signIn) return;
+      const isNew = reader === undefined;
       reader = check.owner.id;
       reportStatus();
+      if (isNew) options.onSignedIn?.();
       return;
     }
     reader = undefined;
@@ -597,8 +620,9 @@ export function createOfflineMode(options: OfflineModeOptions) {
   }
 
   const sendCaptures = oneAtATime(async () => {
-    if (!connection.isOnline() || !hasWaiting('capture')) return;
+    const expected = results.ids();
     try {
+      if (!connection.isOnline() || !hasWaiting('capture')) return;
       const check = await identify();
       if (check.kind === 'unknown') sendLater(RETRY_MS);
       if (check.kind !== 'signed-in') return;
@@ -608,13 +632,17 @@ export function createOfflineMode(options: OfflineModeOptions) {
       if (stopped?.why === 'offline') connection.lost();
       if (stopped?.why === 'later') sendLater(stopped.afterMs);
       if (stopped?.why === 'sign-in') sendLater(RETRY_MS);
+      results.passEnded(expected);
       if (items().length < before && connection.isOnline()) {
-        await options.refreshPages();
+        // Not awaited: the next capture may already be on its way, and somebody watches it.
+        void options.refreshPages('capture').catch(() => {});
         scheduleSync(SYNC_AFTER_CHANGE_MS);
       }
     } catch (error) {
       log(`Could not send what was waiting: ${(error as Error).message}`);
       sendLater(RETRY_MS);
+    } finally {
+      results.passEnded(expected);
     }
   });
 
@@ -725,6 +753,12 @@ export function createOfflineMode(options: OfflineModeOptions) {
         isStored ? NOTE_REFRESH_AGAIN_MS : NOTE_REFRESH_MS,
       ),
     );
+  }
+
+  function canCapture(): boolean {
+    // Perhaps another program was only in the way when the app started.
+    if (!outbox.canStore()) void outbox.open().catch(() => {});
+    return reader !== undefined && outbox.canStore();
   }
 
   session.cookies.on('changed', (_event, cookie, cause, removed) => {
@@ -900,25 +934,56 @@ export function createOfflineMode(options: OfflineModeOptions) {
       }
     },
 
-    canCapture(): boolean {
-      // Perhaps another program was only in the way when the app started.
-      if (!outbox.canStore()) void outbox.open().catch(() => {});
-      return reader !== undefined && outbox.canStore();
+    canCapture,
+
+    /** What quick capture shows. Asks who is signed in if that is not known, but not for long. */
+    async captureAccess(): Promise<CaptureAccess> {
+      await outbox.open().catch(() => {});
+      if (canCapture()) return 'form';
+      if ((await account.cookieHash()) === null) return 'sign-in';
+      let timer: NodeJS.Timeout | undefined;
+      const check = await Promise.race([
+        identify().catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), ACCESS_WITHIN_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (canCapture()) return 'form';
+      return check?.kind === 'signed-out' ? 'sign-in' : 'page';
     },
 
-    /** Keeps a capture made in the shell's own window. Rejects when it cannot be stored. */
-    async capture(input: {
-      mode: Capture['mode'];
-      body: Record<string, string>;
-    }): Promise<void> {
+    /**
+     * Saves a capture made in the shell's own window. It is on disk before anything is sent.
+     * Resolves to what became of it, after a few seconds at most. Rejects when it cannot be
+     * stored. `isOpen` tells whether the window still has the text if the server refuses it.
+     */
+    async capture(
+      input: { mode: Capture['mode']; body: Record<string, string> },
+      isOpen: () => boolean = () => true,
+    ): Promise<CaptureResult> {
       if (reader === undefined) throw new Error('Nobody is signed in.');
-      await outbox.putCapture({ ...input, id: randomUUID(), owner: reader });
-      if (connection.isOnline()) sendWaiting();
+      const item = { ...input, id: randomUUID(), owner: reader };
+      if (!connection.isOnline()) {
+        await outbox.putCapture(item);
+        return { state: 'waiting' };
+      }
+      const result = results.follow(item.id, isOpen);
+      try {
+        await outbox.putCapture(item);
+      } catch (error) {
+        results.drop(item.id);
+        throw error;
+      }
+      sendWaiting();
+      return result;
     },
 
     /** Changes that wait for the user's decision. */
     attention: (): OutboxItem[] =>
-      items().filter((item) => item.state !== 'waiting'),
+      items().filter(
+        ({ id, state }) => state !== 'waiting' && !results.isFollowed(id),
+      ),
 
     async useMine(id: string): Promise<boolean> {
       const check = await identify();
