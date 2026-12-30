@@ -7,6 +7,7 @@ import {
   type PageBridge,
 } from './page-bridge';
 import { KEPT_HEADER, TRIED_HEADER } from './offline/responder';
+import { encodeActionData } from './offline/router-data';
 
 const ORIGIN = 'https://app.notesploy.com';
 const NOTE = '/library/t/11111111-1111-4111-8111-111111111111.data';
@@ -25,6 +26,7 @@ function setup(options: { local?: boolean } = {}) {
     noteSaved: vi.fn<PageBridge['noteSaved']>(),
     keepOpenNotes: vi.fn<PageBridge['keepOpenNotes']>(async () => undefined),
     notify: vi.fn(),
+    signOut: vi.fn<PageBridge['signOut']>(async () => undefined),
   } satisfies PageBridge;
   const editor = { isOpen: false };
   class ServiceWorkerRegistration {
@@ -476,6 +478,44 @@ describe('installPageBridge', () => {
       expect(triedOn(network.mock.lastCall!)).toBeNull();
       await page.fetch(NOTE, on('Bread, eggs', '3'));
       expect(triedOn(network.mock.lastCall!)).toBe(sha256('Bread, milk'));
+    });
+  });
+
+  describe('signing out', () => {
+    const signOut = () => ({
+      method: 'POST',
+      body: new URLSearchParams({ intent: 'signout' }),
+    });
+
+    it('goes on when nothing speaks against it', async () => {
+      const { page, network, bridge } = setup();
+      network.mockResolvedValue(fromApp(202));
+      expect((await page.fetch('/library.data', signOut())).status).toBe(202);
+      expect(bridge.signOut).toHaveBeenCalledOnce();
+      // A shell that cannot answer keeps nobody signed in.
+      bridge.signOut.mockRejectedValueOnce(new Error('gone'));
+      expect((await page.fetch('/library.data', signOut())).status).toBe(202);
+      expect(network).toHaveBeenCalledTimes(2);
+    });
+
+    it('never reaches the server when the user stays', async () => {
+      const { page, network, bridge } = setup();
+      bridge.signOut.mockResolvedValueOnce(encodeActionData({ ok: true }));
+      const answer = await page.fetch(
+        new Request(`${ORIGIN}/library.data`, signOut()),
+      );
+      expect(answer.status).toBe(200);
+      expect(answer.headers.get('x-remix-response')).toBe('yes');
+      expect(await answer.text()).toBe(encodeActionData({ ok: true }));
+      expect(network).not.toHaveBeenCalled();
+    });
+
+    it('is the only thing that is asked about', async () => {
+      const { page, network, bridge } = setup();
+      network.mockImplementation(async () => fromApp());
+      await page.fetch(NOTE, { method: 'POST', body: save() });
+      await page.fetch(NOTE);
+      expect(bridge.signOut).not.toHaveBeenCalled();
     });
   });
 

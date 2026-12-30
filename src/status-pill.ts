@@ -15,7 +15,19 @@ const changes = (count: number) =>
 
 /** What to show, or undefined when everything is in order. */
 export function pillFor(status: OfflineStatus): Pill | undefined {
-  const { offline, waiting, attention } = status;
+  const { offline, waiting, attention, signInToSend = 0 } = status;
+  if (signInToSend > 0) {
+    return {
+      state: 'attention',
+      text: `${changes(signInToSend)} ${signInToSend === 1 ? 'is' : 'are'} waiting. Sign in to send ${signInToSend === 1 ? 'it' : 'them'}.`,
+    };
+  }
+  if (offline && attention > 0) {
+    return {
+      state: 'offline',
+      text: `You’re offline · ${changes(attention)} ${attention === 1 ? 'needs' : 'need'} your attention`,
+    };
+  }
   if (offline) {
     return {
       state: 'offline',

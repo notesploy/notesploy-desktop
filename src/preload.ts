@@ -23,6 +23,7 @@ import {
   OFFLINE_STATUS_CHANNEL,
   REVIEW_CHANGES_CHANNEL,
   SAVE_REFUSED_CHANNEL,
+  SIGN_OUT_CHANNEL,
   type SavedNote,
 } from './page-bridge';
 import { createStatusPill } from './status-pill';
@@ -74,6 +75,8 @@ contextBridge.executeInMainWorld({
         ipcRenderer.send(NOTE_SAVED_CHANNEL, saved),
       notify: (title: string, body: string): void =>
         ipcRenderer.send(NOTIFICATION_CHANNEL, { title, body }),
+      signOut: (): Promise<string | undefined> =>
+        ipcRenderer.invoke(SIGN_OUT_CHANNEL),
     },
   ],
 });
