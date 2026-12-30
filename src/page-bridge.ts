@@ -11,6 +11,8 @@ export const KEEP_OPEN_NOTES_CHANNEL = 'notesploy:keep-open-notes';
 export const NOTIFICATION_CHANNEL = 'notesploy:notification';
 export const OFFLINE_STATUS_CHANNEL = 'notesploy:offline-status';
 export const REVIEW_CHANGES_CHANNEL = 'notesploy:review-changes';
+export const STORED_NOTE_CHANNEL = 'notesploy:stored-note';
+export const REFRESH_PAGE_CHANNEL = 'notesploy:refresh-page';
 
 export interface SavedNote {
   /** Where the save was posted to. */
@@ -26,6 +28,13 @@ export interface PageBridge {
    * answered on this computer. In doubt, the shell first finds out whether it is only this one.
    */
   requestFailed(inDoubt: boolean): Promise<boolean>;
+  /**
+   * The server is taking long to answer for a note that is being opened. Resolves to the note's
+   * page data as it is kept on this computer, if it is.
+   */
+  storedNote(address: string): Promise<string | undefined>;
+  /** What the page shows came from this computer, and the server has answered by now. */
+  refresh(): void;
   /** The note has moved on. Resolves true when the same save will now be kept on this computer. */
   saveRefused(): Promise<boolean>;
   noteSaved(saved: SavedNote): void;
@@ -47,7 +56,10 @@ export interface PageBridge {
  * headers are explained in responder.ts.
  */
 export function installPageBridge(bridge: PageBridge): void {
-  const READ_TIMEOUT_MS = 6_000;
+  // Then the shell asks Notesploy whether it is there. This request goes on meanwhile.
+  const READ_TIMEOUT_MS = 2_000;
+  // So much later, a note that is on this computer is shown from there.
+  const STORED_NOTE_AFTER_MS = 1_000;
   const SAVE_TIMEOUT_MS = 15_000;
   const TRIED_HEADER = 'x-notesploy-tried';
   const KEPT_HEADER = 'x-notesploy-kept';
@@ -87,6 +99,8 @@ export function installPageBridge(bridge: PageBridge): void {
     isData: boolean;
     /** The data of a note's page. */
     isNotePage?: boolean;
+    /** The address of a note that is not on screen yet. */
+    opens?: string;
     /** A note edit or a capture: whatever goes wrong, the text must not be lost. */
     isSave: boolean;
     timeout: number;
@@ -127,7 +141,21 @@ export function installPageBridge(bridge: PageBridge): void {
     if (method === 'GET') {
       const timeout = isData ? READ_TIMEOUT_MS : 0;
       const isNotePage = NOTE_PAGE.test(url.pathname);
-      return { isData, isNotePage, isSave: false, timeout, signal, send };
+      // The data of a note that is already shown is never replaced by an older version.
+      const shown = `${new URL(window.location.href).pathname}.data`;
+      const opens =
+        isNotePage && url.pathname !== shown
+          ? url.pathname + url.search
+          : undefined;
+      return {
+        isData,
+        isNotePage,
+        opens,
+        isSave: false,
+        timeout,
+        signal,
+        send,
+      };
     }
     if (method !== 'POST' || !isData) return undefined;
 
@@ -285,6 +313,37 @@ export function installPageBridge(bridge: PageBridge): void {
     return response;
   };
 
+  /** Never resolves when the note is not on this computer: then everybody goes on waiting. */
+  async function storedNote(address: string): Promise<Response> {
+    await new Promise((resolve) => setTimeout(resolve, STORED_NOTE_AFTER_MS));
+    const page = await bridge.storedNote(address).catch(() => undefined);
+    if (page === undefined) return new Promise(() => {});
+    return new Response(page, {
+      status: 200,
+      headers: {
+        'content-type': 'text/x-script; charset=utf-8',
+        'x-remix-response': 'yes',
+      },
+    });
+  }
+
+  /**
+   * The page shows a note from this computer while the server is still being waited for. Whatever
+   * comes of that, the page learns of it: from a new reading, or from the shell going offline.
+   */
+  async function settleLater(
+    kind: Repeatable,
+    first: Promise<Response>,
+    lost: Promise<boolean>,
+  ): Promise<void> {
+    // The request may still fail later. Its result no longer matters.
+    first.catch(() => {});
+    if (await lost) return;
+    const { response } = await outcomeOf(first, 0);
+    if (response && isAnswer(kind, response)) bridge.refresh();
+    else if (!leaving) await bridge.requestFailed(response !== undefined);
+  }
+
   async function answerFor(kind: Repeatable): Promise<Response> {
     const { send, signal, note, earlier } = kind;
     const failed = (inDoubt: boolean) =>
@@ -297,7 +356,18 @@ export function installPageBridge(bridge: PageBridge): void {
         () => false,
         () => false,
       );
-      if (await Promise.race([failed(true), arrived])) {
+      const lost = failed(true);
+      const next = await Promise.race([
+        lost.then((isLost) => isLost || arrived),
+        arrived,
+        ...(kind.opens === undefined ? [] : [storedNote(kind.opens)]),
+      ]);
+      if (next instanceof Response) {
+        // Fails only when the page has given the request up.
+        void settleLater(kind, first, lost).catch(() => {});
+        return next;
+      }
+      if (next) {
         first.catch(() => {});
         return send(earlier ?? '');
       }

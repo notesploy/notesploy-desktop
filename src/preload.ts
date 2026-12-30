@@ -26,8 +26,10 @@ import {
   NOTE_SAVED_CHANNEL,
   NOTIFICATION_CHANNEL,
   OFFLINE_STATUS_CHANNEL,
+  REFRESH_PAGE_CHANNEL,
   REVIEW_CHANGES_CHANNEL,
   SAVE_REFUSED_CHANNEL,
+  STORED_NOTE_CHANNEL,
   type SavedNote,
 } from './page-bridge';
 import { createStatusPill } from './status-pill';
@@ -68,6 +70,9 @@ contextBridge.executeInMainWorld({
     {
       requestFailed: (inDoubt: boolean): Promise<boolean> =>
         ipcRenderer.invoke(CONNECTION_LOST_CHANNEL, inDoubt),
+      storedNote: (address: string): Promise<string | undefined> =>
+        ipcRenderer.invoke(STORED_NOTE_CHANNEL, address),
+      refresh: (): void => ipcRenderer.send(REFRESH_PAGE_CHANNEL),
       saveRefused: (): Promise<boolean> =>
         ipcRenderer.invoke(SAVE_REFUSED_CHANNEL),
       keepOpenNotes: (

@@ -16,11 +16,13 @@ const fromApp = (status = 200) =>
 const badGateway = () => new Response('<h1>Bad gateway</h1>', { status: 502 });
 const failedToFetch = () => Promise.reject(new TypeError('Failed to fetch'));
 
-function setup(options: { local?: boolean } = {}) {
+function setup(options: { local?: boolean; stored?: string } = {}) {
   const network = vi.fn<typeof fetch>();
   const isKeptHere = async () => options.local ?? true;
   const bridge = {
     requestFailed: vi.fn<PageBridge['requestFailed']>(isKeptHere),
+    storedNote: vi.fn<PageBridge['storedNote']>(async () => options.stored),
+    refresh: vi.fn(),
     saveRefused: vi.fn<PageBridge['saveRefused']>(isKeptHere),
     noteSaved: vi.fn<PageBridge['noteSaved']>(),
     keepOpenNotes: vi.fn<PageBridge['keepOpenNotes']>(async () => undefined),
@@ -230,6 +232,109 @@ describe('installPageBridge', () => {
       network.mockResolvedValueOnce(badGateway());
       expect((await page.fetch(NOTE)).status).toBe(502);
       expect(bridge.requestFailed.mock.calls).toEqual([[true]]);
+    });
+  });
+
+  describe('while a note that is on this computer is slow to come', () => {
+    const STORED = '["stored"]';
+    /** The first request, which hangs until the test decides. */
+    function slow(options: Parameters<typeof setup>[0]) {
+      const app = setup(options);
+      const first = {
+        arrive: (_response: Response) => {},
+        fail: (_error: Error) => {},
+      };
+      app.network.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            first.arrive = resolve;
+            first.fail = reject;
+          }),
+      );
+      return { ...app, first };
+    }
+    const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+    it('shows that one after three seconds, and reads it again later', async () => {
+      const { page, bridge, first } = slow({ local: false, stored: STORED });
+      const answer = page.fetch(`${NOTE}?_routes=x`);
+      await pass(2_999);
+      expect(bridge.storedNote).not.toHaveBeenCalled();
+      await pass(1);
+      const response = await answer;
+      expect(await response.text()).toBe(STORED);
+      // Without the mark, the router would take it for a broken connection.
+      expect(response.headers.has('x-remix-response')).toBe(true);
+      expect(bridge.storedNote).toHaveBeenCalledWith(`${NOTE}?_routes=x`);
+      expect(bridge.refresh).not.toHaveBeenCalled();
+      first.arrive(fromApp());
+      await pass(0);
+      expect(bridge.refresh).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not wait until it is certain that the network is dead', async () => {
+      const { page, network, bridge, first } = slow({ stored: STORED });
+      let isLost = (_lost: boolean) => {};
+      bridge.requestFailed.mockReturnValueOnce(
+        new Promise((resolve) => (isLost = resolve)),
+      );
+      const answer = page.fetch(NOTE);
+      await pass(3_000);
+      expect(await (await answer).text()).toBe(STORED);
+      // The shell is offline now, and reads the page again when that is over.
+      isLost(true);
+      first.fail(new TypeError('Failed to fetch'));
+      await pass(60_000);
+      expect(bridge.requestFailed).toHaveBeenCalledTimes(1);
+      expect(bridge.refresh).not.toHaveBeenCalled();
+      expect(network).toHaveBeenCalledTimes(1);
+    });
+
+    it('still reports a request that fails in the end', async () => {
+      const { page, bridge, first } = slow({ local: false, stored: STORED });
+      const answer = page.fetch(NOTE);
+      await pass(3_000);
+      await answer;
+      first.fail(new TypeError('Failed to fetch'));
+      await pass(0);
+      expect(bridge.requestFailed.mock.calls).toEqual([[true], [false]]);
+      expect(bridge.refresh).not.toHaveBeenCalled();
+    });
+
+    it('takes the answer of the server when that comes first', async () => {
+      const { page, bridge, first } = slow({ local: false, stored: STORED });
+      const answer = page.fetch(NOTE);
+      await pass(2_500);
+      first.arrive(fromApp());
+      expect(await (await answer).text()).toBe('[]');
+      await pass(60_000);
+      expect(bridge.refresh).not.toHaveBeenCalled();
+    });
+
+    it('goes on waiting when it is not on this computer', async () => {
+      const { page, bridge, first } = slow({ local: false });
+      const answer = page.fetch(NOTE);
+      await pass(60_000);
+      expect(bridge.storedNote).toHaveBeenCalledTimes(1);
+      first.arrive(fromApp());
+      expect(await (await answer).text()).toBe('[]');
+    });
+
+    it('never puts an older version over a note that is shown', async () => {
+      const { page, bridge, first } = slow({ local: false, stored: STORED });
+      page.location.href = ORIGIN + NOTE.replace('.data', '');
+      const answer = page.fetch(NOTE);
+      await pass(60_000);
+      expect(bridge.storedNote).not.toHaveBeenCalled();
+      first.arrive(fromApp());
+      expect(await (await answer).text()).toBe('[]');
+    });
+
+    it('asks only for notes', async () => {
+      const { page, bridge } = slow({ local: false, stored: STORED });
+      void page.fetch('/library.data');
+      await pass(60_000);
+      expect(bridge.storedNote).not.toHaveBeenCalled();
     });
   });
 

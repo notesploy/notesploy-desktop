@@ -83,8 +83,10 @@ import {
   OFFLINE_STATUS_CHANNEL,
   parseNotification,
   parseSavedNote,
+  REFRESH_PAGE_CHANNEL,
   REVIEW_CHANGES_CHANNEL,
   SAVE_REFUSED_CHANNEL,
+  STORED_NOTE_CHANNEL,
 } from './page-bridge';
 import {
   IS_WEB_APP,
@@ -632,6 +634,15 @@ function runDesktopApp() {
   ipcMain.on(NETWORK_CHANNEL, (event, up: unknown) => {
     if (isFromApp(event) && typeof up === 'boolean')
       offline?.networkChanged(up);
+  });
+  ipcMain.handle(STORED_NOTE_CHANNEL, (event, address: unknown) =>
+    isFromApp(event) && typeof address === 'string'
+      ? offline?.storedNote(address)
+      : undefined,
+  );
+  ipcMain.on(REFRESH_PAGE_CHANNEL, (event) => {
+    if (!isFromApp(event) || !event.senderFrame) return;
+    void runInPage(event.senderFrame, refreshScript());
   });
   ipcMain.on(REVIEW_CHANGES_CHANNEL, (event) => {
     if (isFromApp(event)) void dialogs?.review();
