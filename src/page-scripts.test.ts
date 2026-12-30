@@ -6,6 +6,7 @@ import {
   refreshAfterEditingScript,
   refreshScript,
   runInPage,
+  saveInPage,
 } from './page-scripts';
 
 /** A page of the web app with a note editor, and the scripts run in it as Electron would. */
@@ -103,6 +104,70 @@ describe('page scripts', () => {
       expect(navigate).not.toHaveBeenCalled();
       // Every question makes the editor save again.
       expect(target.events.length).toBeLessThan(6);
+    });
+  });
+
+  describe('saving before the page goes', () => {
+    it('answers at once when there is nothing to save', async () => {
+      const target = page(ready({}));
+      expect(await saveInPage(target)).toBe('saved');
+      expect(target.events).toEqual(['beforeunload']);
+    });
+
+    it('waits until the last words are saved', async () => {
+      const router = ready({});
+      const target = page(router);
+      target.editor.unsaved = 1;
+      target.editor.save = () => {
+        router.state.fetchers.set('save', { state: 'submitting' });
+        setTimeout(
+          () => router.state.fetchers.set('save', { state: 'idle' }),
+          150,
+        );
+      };
+      const before = Date.now();
+      expect(await saveInPage(target)).toBe('saved');
+      expect(Date.now() - before).toBeGreaterThanOrEqual(140);
+    });
+
+    it('does not wait for a save that will not come', async () => {
+      const target = page(ready({}));
+      target.editor.unsaved = Infinity;
+      expect(await saveInPage(target)).toBe('unsaved');
+    });
+
+    it('gives up on a slow save within three seconds', async () => {
+      vi.useFakeTimers();
+      const router = ready({});
+      router.state.fetchers.set('save', { state: 'submitting' });
+      const target = page(router);
+      target.editor.unsaved = Infinity;
+      const result = saveInPage(target);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await result).toBe('unsaved');
+    });
+
+    it('cannot save a page that is not the web app’s', async () => {
+      const target = page();
+      expect(await saveInPage(target)).toBe('saved');
+      target.editor.unsaved = Infinity;
+      expect(await saveInPage(target)).toBe('unsaved');
+    });
+
+    it('waits no longer than that for a page that hangs', async () => {
+      vi.useFakeTimers();
+      const result = saveInPage({
+        executeJavaScript: () => new Promise(() => {}),
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await result).toBe('silent');
+    });
+
+    it('takes a page that is gone for silent', async () => {
+      const gone = {
+        executeJavaScript: () => Promise.reject(new Error('gone')),
+      };
+      expect(await saveInPage(gone)).toBe('silent');
     });
   });
 
