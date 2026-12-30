@@ -42,6 +42,7 @@ import {
 import {
   CANCEL_BROWSER_SIGN_IN_CHANNEL,
   createBrowserSignInIpc,
+  SIGN_IN_PROGRESS_CHANNEL,
   START_BROWSER_SIGN_IN_CHANNEL,
 } from './browser-sign-in-ipc';
 import { createBrowserSignIn, SESSION_COOKIE_NAME } from './browser-sign-in';
@@ -378,6 +379,15 @@ function runDesktopApp() {
       signInRetry.remember(url);
       loadInApp(url);
     },
+    onAccepted: () => {
+      // Quick capture can show the sign-in page, too.
+      for (const { webContents } of BrowserWindow.getAllWindows()) {
+        if (isAllowedOrigin(webContents.getURL(), appUrl.origin)) {
+          webContents.send(SIGN_IN_PROGRESS_CHANNEL);
+        }
+      }
+    },
+    isSignInPage: () => isSignInPage(appPage()),
     log: (message) => {
       if (!app.isPackaged) console.info(message);
     },
@@ -596,6 +606,10 @@ function runDesktopApp() {
     return isAllowedOrigin(contents.getURL(), appUrl.origin)
       ? contents
       : undefined;
+  }
+
+  function isSignInPage(contents: WebContents | undefined): boolean {
+    return URL.parse(contents?.getURL() ?? '')?.pathname === '/login';
   }
 
   function showOfflineStatus(status: OfflineStatus): void {

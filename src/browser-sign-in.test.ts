@@ -34,6 +34,8 @@ function harness(overrides: Partial<BrowserSignInDeps> = {}) {
     })),
     setSessionCookie: vi.fn(async (_cookie: SessionCookie) => {}),
     loadApp: vi.fn((_url: string) => {}),
+    onAccepted: vi.fn(),
+    isSignInPage: vi.fn(() => false),
     log: vi.fn((_message: string) => {}),
   };
   // Spies are kept typed so tests can read .mock.calls; overrides replace them for one test.
@@ -196,6 +198,69 @@ describe('pending attempt', () => {
   });
 });
 
+describe('what the page hears', () => {
+  it('is told at once that the browser has done its part', async () => {
+    const h = harness();
+    h.deps.onAccepted.mockImplementation(() => {
+      expect(h.deps.fetch).not.toHaveBeenCalled();
+    });
+    await h.signIn.start('google');
+    expect(h.deps.onAccepted).not.toHaveBeenCalled();
+    await h.signIn.handleAuthCode(CODE);
+    await h.signIn.handleAuthCode(CODE);
+    expect(h.deps.onAccepted).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks to start over on the sign-in page when nothing waits for the code', async () => {
+    const h = harness();
+    h.deps.isSignInPage.mockReturnValue(true);
+    // The app was quit and opened again while the user was in the browser.
+    await h.signIn.handleAuthCode(CODE);
+    expect(h.deps.loadApp.mock.calls).toEqual([[RETRY]]);
+    expect(h.deps.onAccepted).not.toHaveBeenCalled();
+  });
+
+  it('does the same for a code that arrives too late', async () => {
+    const h = harness();
+    h.deps.isSignInPage.mockReturnValue(true);
+    await h.signIn.start('google');
+    h.advance(BROWSER_SIGN_IN_TTL_MS);
+    await h.signIn.handleAuthCode(CODE);
+    expect(h.deps.loadApp.mock.calls).toEqual([[RETRY]]);
+    expect(h.deps.fetch).not.toHaveBeenCalled();
+  });
+
+  it('is not sent back when the browser hands over the same link twice', async () => {
+    const h = harness();
+    // The sign-in page is still there while the app loads.
+    h.deps.isSignInPage.mockReturnValue(true);
+    await h.signIn.start('google');
+    await h.signIn.handleAuthCode(CODE);
+    await h.signIn.handleAuthCode(CODE);
+    expect(h.deps.loadApp.mock.calls).toEqual([[`${ORIGIN}/`]]);
+  });
+});
+
+describe('cancelling while the code is exchanged', () => {
+  it.each([200, 500])('uses no answer, whatever it is (%i)', async (status) => {
+    const h = harness();
+    await h.signIn.start('google');
+    h.deps.fetch.mockImplementationOnce(async () => {
+      h.signIn.cancel();
+      return {
+        status,
+        json: async () => ({
+          sessionToken: TOKEN,
+          expiresAt: new Date(h.deps.now() + HOUR_MS).toISOString(),
+        }),
+      };
+    });
+    await h.signIn.handleAuthCode(CODE);
+    expect(h.deps.setSessionCookie).not.toHaveBeenCalled();
+    expect(h.deps.loadApp).not.toHaveBeenCalled();
+  });
+});
+
 describe('exchange request', () => {
   it('sends the code and verifier as JSON with the desktop header and no Origin or cookies', async () => {
     const h = harness();
@@ -248,6 +313,29 @@ describe('successful exchange', () => {
     expect(h.deps.loadApp).toHaveBeenCalledWith(`${ORIGIN}/`);
     expect(h.deps.loadApp).not.toHaveBeenCalledWith(RETRY);
   });
+
+  it.each([
+    [true, '/?new=1'],
+    [false, '/'],
+    [undefined, '/'],
+    ['true', '/'],
+  ])(
+    'opens the setup screens only for a new account (%j)',
+    async (created, path) => {
+      const h = harness();
+      h.deps.fetch.mockImplementationOnce(async () => ({
+        status: 200,
+        json: async () => ({
+          sessionToken: TOKEN,
+          expiresAt: new Date(h.deps.now() + HOUR_MS).toISOString(),
+          created,
+        }),
+      }));
+      await h.signIn.start('google');
+      await h.signIn.handleAuthCode(CODE);
+      expect(h.deps.loadApp.mock.calls).toEqual([[ORIGIN + path]]);
+    },
+  );
 
   it('takes the cookie expiry from the server, in whole seconds', async () => {
     const expiresAt = '2030-01-02T03:04:05.678Z';

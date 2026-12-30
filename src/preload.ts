@@ -5,6 +5,10 @@ import type {
   BrowserSignInStartResult,
 } from './browser-sign-in';
 import {
+  SIGN_IN_PROGRESS_CHANNEL,
+  type SignInProgress,
+} from './browser-sign-in-ipc';
+import {
   CAPTURE_CHANNEL,
   CAPTURE_NOTICE_CHANNEL,
   CAPTURE_TYPED_CHANNEL,
@@ -53,6 +57,18 @@ contextBridge.exposeInMainWorld('notesployDesktop', {
   // Abandons the sign-in in progress, if any.
   cancelBrowserSignIn: (): void => {
     ipcRenderer.send('notesploy:cancel-browser-sign-in');
+  },
+  // Calls back once the browser has done its part of a sign-in. The app loads its next page when
+  // the rest is done. Returns a function that stops the calls.
+  onSignInProgress: (
+    listener: (state: SignInProgress) => void,
+  ): (() => void) => {
+    if (typeof listener !== 'function') return () => {};
+    const report = () => listener('signing-in');
+    ipcRenderer.on(SIGN_IN_PROGRESS_CHANNEL, report);
+    return () => {
+      ipcRenderer.removeListener(SIGN_IN_PROGRESS_CHANNEL, report);
+    };
   },
 });
 
