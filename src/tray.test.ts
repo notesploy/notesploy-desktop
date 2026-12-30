@@ -1,9 +1,13 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildTrayMenuTemplate,
   createTray,
   setTrayMenu,
   TRAY_TOOLTIP,
+  trayHint,
+  trayIconPath,
   trayTooltip,
   type NativeImageLike,
   type TrayLike,
@@ -16,14 +20,29 @@ const DEFAULT_KEYS = 'CommandOrControl+Alt+Shift+N';
 function menu(overrides: Partial<TrayMenuOptions> = {}): TrayMenuOptions {
   return {
     platform: 'win32',
+    version: '0.9.0-beta.1',
     shortcut: DEFAULT_KEYS,
     shortcutWorks: true,
+    update: { state: 'current', version: null },
+    canInstall: true,
+    waiting: 0,
+    attention: 0,
+    startAtLogin: false,
+    keepRunning: true,
+    onInstallUpdate: vi.fn(),
+    onReview: vi.fn(),
     onOpen: vi.fn(),
     onQuickCapture: vi.fn(),
+    onChooseShortcut: vi.fn(),
+    onRecordShortcut: vi.fn(),
     onOpenLibrary: vi.fn(),
     onOfflineCopy: vi.fn(),
-    onChooseShortcut: vi.fn(),
-    onGetNewVersion: vi.fn(),
+    onOpenSettings: vi.fn(),
+    onStartAtLogin: vi.fn(),
+    onKeepRunning: vi.fn(),
+    onCheckForUpdates: vi.fn(),
+    onKeyboardShortcuts: vi.fn(),
+    onSendFeedback: vi.fn(),
     onQuit: vi.fn(),
     ...overrides,
   };
@@ -32,35 +51,59 @@ function menu(overrides: Partial<TrayMenuOptions> = {}): TrayMenuOptions {
 const labelsOf = (items: TrayMenuItem[]) =>
   items.map((item) => ('label' in item ? item.label : 'sep'));
 
-function submenuOf(items: TrayMenuItem[]) {
-  const item = items.find((candidate) => 'submenu' in candidate);
-  if (!item || !('submenu' in item)) throw new Error('There is no submenu.');
+function itemOf(items: TrayMenuItem[], label: string) {
+  const item = items.find(
+    (candidate) => 'label' in candidate && candidate.label.startsWith(label),
+  );
+  if (!item || !('label' in item)) throw new Error(`There is no ${label}.`);
   return item;
 }
 
+function submenuOf(items: TrayMenuItem[], label = 'Quick capture shortcut') {
+  const item = itemOf(items, label);
+  if (!('submenu' in item)) throw new Error(`${label} has no submenu.`);
+  return item;
+}
+
+function press(items: TrayMenuItem[], label: string) {
+  const item = itemOf(items, label);
+  if (!('click' in item)) throw new Error(`${label} does nothing.`);
+  item.click();
+}
+
 describe('buildTrayMenuTemplate', () => {
-  it('lists the menu items in order with a separator before Quit', () => {
+  it('lists the menu items in order', () => {
     const items = buildTrayMenuTemplate(menu());
     expect(labelsOf(items)).toEqual([
       'Open Notesploy',
-      'Save copied link',
+      'Quick capture…',
+      'Quick capture shortcut',
       'Library',
       'Offline copy…',
-      'Quick capture shortcut',
+      'sep',
+      'Settings…',
+      'Open when I sign in to this computer',
+      'Keep running when the window is closed',
+      'Help',
       'sep',
       'Quit Notesploy',
     ]);
-    expect(items[5]).toEqual({ type: 'separator' });
+    expect(labelsOf(submenuOf(items, 'Help').submenu)).toEqual([
+      'Notesploy 0.9.0-beta.1',
+      'Check for updates',
+      'Keyboard shortcuts',
+      'Send feedback…',
+    ]);
   });
 
-  it('shows the quick capture accelerator on the save item only', () => {
+  it('shows the keys beside quick capture only', () => {
     const items = buildTrayMenuTemplate(menu());
     const withAccelerator = items.filter(
       (item) => 'accelerator' in item && item.accelerator,
     );
     expect(withAccelerator).toHaveLength(1);
     expect(withAccelerator[0]).toMatchObject({
-      label: 'Save copied link',
+      label: 'Quick capture…',
       accelerator: DEFAULT_KEYS,
     });
   });
@@ -82,17 +125,26 @@ describe('buildTrayMenuTemplate', () => {
       'Ctrl+Shift+Space',
       'Ctrl+Shift+F9',
       'Off',
+      'sep',
+      'Other keys…',
     ]);
-    expect(submenu.map((item) => 'checked' in item && item.checked)).toEqual([
-      false,
-      false,
-      true,
-      false,
-      false,
-    ]);
-    const last = submenu[4];
-    if ('click' in last) last.click();
+    expect(
+      submenu.slice(0, 5).map((item) => 'checked' in item && item.checked),
+    ).toEqual([false, false, true, false, false]);
+    press(submenu, 'Off');
     expect(options.onChooseShortcut).toHaveBeenCalledExactlyOnceWith('off');
+    press(submenu, 'Other keys…');
+    expect(options.onRecordShortcut).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows recorded keys as the current choice', () => {
+    const items = buildTrayMenuTemplate(
+      menu({ shortcut: 'CommandOrControl+Shift+K' }),
+    );
+    expect(submenuOf(items).submenu[0]).toMatchObject({
+      label: 'Ctrl+Shift+K',
+      checked: true,
+    });
   });
 
   it('says when the shortcut does not work', () => {
@@ -100,30 +152,120 @@ describe('buildTrayMenuTemplate', () => {
     expect(submenuOf(items).label).toBe('Quick capture shortcut (not working)');
   });
 
-  it('puts a new version first', () => {
-    const options = menu({ newVersion: '0.9.0-alpha.4' });
+  it('puts an update first, then the changes to review', () => {
+    const options = menu({
+      update: { state: 'ready', version: '1.0.1' },
+      attention: 1,
+    });
     const items = buildTrayMenuTemplate(options);
     expect(labelsOf(items).slice(0, 3)).toEqual([
-      'Get version 0.9.0-alpha.4…',
-      'sep',
+      'Restart to update to 1.0.1',
+      'Review 1 change…',
       'Open Notesploy',
     ]);
-    const [first] = items;
-    if ('click' in first) first.click();
-    expect(options.onGetNewVersion).toHaveBeenCalledTimes(1);
+    press(items, 'Restart to update');
+    press(items, 'Review');
+    expect(options.onInstallUpdate).toHaveBeenCalledTimes(1);
+    expect(options.onReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers a version to download, but not one that is on its way', () => {
+    const update = { state: 'available', version: '0.9.0-beta.2' } as const;
+    const first = (overrides: Partial<TrayMenuOptions>) =>
+      labelsOf(buildTrayMenuTemplate(menu(overrides)))[0];
+    expect(first({ update })).toBe('Download version 0.9.0-beta.2…');
+    expect(first({ update, canInstall: false })).toBe('Open Notesploy');
+    expect(first({ update: { state: 'ready', version: null } })).toBe(
+      'Restart to update',
+    );
+  });
+
+  it('says what has not been sent yet where the user quits', () => {
+    const last = (waiting: number) =>
+      labelsOf(buildTrayMenuTemplate(menu({ waiting }))).at(-1);
+    expect(last(1)).toBe('Quit Notesploy (1 change not sent yet)');
+    expect(last(2)).toBe('Quit Notesploy (2 changes not sent yet)');
+  });
+
+  it('turns the two settings on and off', () => {
+    const options = menu({ startAtLogin: false, keepRunning: true });
+    const items = buildTrayMenuTemplate(options);
+    expect(itemOf(items, 'Open when')).toMatchObject({
+      type: 'checkbox',
+      checked: false,
+    });
+    press(items, 'Open when');
+    press(items, 'Keep running');
+    expect(options.onStartAtLogin).toHaveBeenCalledExactlyOnceWith(true);
+    expect(options.onKeepRunning).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it('leaves out what this install cannot do', () => {
+    const items = buildTrayMenuTemplate(
+      menu({
+        startAtLogin: null,
+        keepRunning: null,
+        update: { state: 'store', version: null },
+      }),
+    );
+    const labels = labelsOf(items);
+    expect(labels).not.toContain('Open when I sign in to this computer');
+    expect(labels).not.toContain('Keep running when the window is closed');
+    expect(labelsOf(submenuOf(items, 'Help').submenu)).not.toContain(
+      'Check for updates',
+    );
   });
 
   it('wires each item to its callback', () => {
     const cb = menu();
     const items = buildTrayMenuTemplate(cb);
-    for (const item of items) {
+    const help = submenuOf(items, 'Help').submenu;
+    for (const item of [...items, ...help]) {
       if ('click' in item) item.click();
     }
-    expect(cb.onOpen).toHaveBeenCalledTimes(1);
-    expect(cb.onQuickCapture).toHaveBeenCalledTimes(1);
-    expect(cb.onOpenLibrary).toHaveBeenCalledTimes(1);
-    expect(cb.onOfflineCopy).toHaveBeenCalledTimes(1);
-    expect(cb.onQuit).toHaveBeenCalledTimes(1);
+    for (const callback of [
+      cb.onOpen,
+      cb.onQuickCapture,
+      cb.onOpenLibrary,
+      cb.onOfflineCopy,
+      cb.onOpenSettings,
+      cb.onCheckForUpdates,
+      cb.onKeyboardShortcuts,
+      cb.onSendFeedback,
+      cb.onQuit,
+    ]) {
+      expect(callback).toHaveBeenCalledTimes(1);
+    }
+  });
+});
+
+describe('trayHint', () => {
+  it('says where the app is, what for, and how to quit it', () => {
+    expect(trayHint('win32', 'Ctrl+Alt+Shift+N')).toBe(
+      'It is next to the clock, maybe behind the ^ arrow. Press Ctrl+Alt+Shift+N in any app to save what you copied. To quit, right-click the icon.',
+    );
+    const linux = trayHint('linux', '');
+    expect(linux).not.toContain('^');
+    expect(linux).not.toContain('Press');
+  });
+});
+
+describe('trayIconPath', () => {
+  it('uses the mark alone in the macOS menu bar', () => {
+    expect(trayIconPath('win32', '/icons', '/icons/app.ico')).toBe(
+      '/icons/app.ico',
+    );
+    expect(trayIconPath('darwin', '/icons', '/icons/app.png')).toBe(
+      path.join('/icons', 'trayTemplate.png'),
+    );
+  });
+
+  it.each([
+    ['trayTemplate.png', 16],
+    ['trayTemplate@2x.png', 32],
+  ])('%s is %i pixels wide and high', (name, size) => {
+    const png = readFileSync(path.join('assets', 'icons', name));
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([size, size]);
   });
 });
 
@@ -136,17 +278,25 @@ describe('trayTooltip', () => {
   ])('with offline %s and %i waiting is %s', (offline, waiting, expected) => {
     expect(trayTooltip({ offline, waiting })).toBe(expected);
   });
+
+  it('does not blame the network when it is up', () => {
+    expect(trayTooltip({ offline: true, networkUp: true, waiting: 0 })).toBe(
+      'Notesploy (can’t be reached)',
+    );
+    expect(trayTooltip({ offline: true, networkUp: false, waiting: 0 })).toBe(
+      'Notesploy (offline)',
+    );
+  });
+
+  it('counts the changes that need a decision', () => {
+    expect(trayTooltip({ offline: false, waiting: 0, attention: 2 })).toBe(
+      'Notesploy (2 changes to review)',
+    );
+  });
 });
 
-function fakeImage(): NativeImageLike & {
-  resize: ReturnType<typeof vi.fn>;
-  setTemplateImage: ReturnType<typeof vi.fn>;
-} {
-  const image = {
-    resize: vi.fn(() => image),
-    setTemplateImage: vi.fn(),
-  };
-  return image as NativeImageLike & typeof image;
+function fakeImage() {
+  return { setTemplateImage: vi.fn<NativeImageLike['setTemplateImage']>() };
 }
 
 function fakeTrayDeps(platform: NodeJS.Platform) {
@@ -197,11 +347,13 @@ describe('createTray', () => {
   it('can be given a new menu later', () => {
     const deps = fakeTrayDeps('win32');
     const tray = createTray(deps.options);
-    setTrayMenu(tray, deps.Menu, menu({ newVersion: '1.0.0' }));
+    setTrayMenu(tray, deps.Menu, menu({ waiting: 1 }));
     expect(deps.trayInstance.setContextMenu).toHaveBeenCalledTimes(2);
     expect(deps.Menu.buildFromTemplate).toHaveBeenLastCalledWith(
       expect.arrayContaining([
-        expect.objectContaining({ label: 'Get version 1.0.0…' }),
+        expect.objectContaining({
+          label: 'Quit Notesploy (1 change not sent yet)',
+        }),
       ]),
     );
   });
@@ -212,7 +364,6 @@ describe('createTray', () => {
     expect(deps.nativeImage.createFromPath).toHaveBeenCalledWith(
       '/icons/notesploy.png',
     );
-    expect(deps.loaded.resize).not.toHaveBeenCalled();
     expect(deps.loaded.setTemplateImage).not.toHaveBeenCalled();
   });
 
@@ -227,14 +378,11 @@ describe('createTray', () => {
     }
   });
 
-  it('resizes to a 16px template image on macOS and does not bind click', () => {
+  it('uses a template image on macOS and does not bind click', () => {
     const deps = fakeTrayDeps('darwin');
     createTray(deps.options);
-    expect(deps.loaded.resize).toHaveBeenCalledWith({ width: 16, height: 16 });
-    const resized = deps.loaded.resize.mock.results[0]
-      ?.value as typeof deps.loaded;
-    expect(resized.setTemplateImage).toHaveBeenCalledWith(true);
-    expect(deps.Tray).toHaveBeenCalledWith(resized);
+    expect(deps.loaded.setTemplateImage).toHaveBeenCalledWith(true);
+    expect(deps.Tray).toHaveBeenCalledWith(deps.loaded);
     expect(deps.trayInstance.on).not.toHaveBeenCalled();
   });
 });

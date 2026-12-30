@@ -467,6 +467,10 @@ describe('reload and zoom keys while the bar has the focus', () => {
     expect(page.reload).toHaveBeenCalledTimes(1);
     expect(press(contents(), 'R', { control: true, shift: true })).toBe(true);
     expect(page.reloadIgnoringCache).toHaveBeenCalledTimes(1);
+    expect(press(contents(), 'F5')).toBe(true);
+    expect(page.reload).toHaveBeenCalledTimes(2);
+    expect(press(contents(), 'F5', control)).toBe(true);
+    expect(page.reloadIgnoringCache).toHaveBeenCalledTimes(2);
   });
 
   it('leaves every other key alone', () => {

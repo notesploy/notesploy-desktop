@@ -1,8 +1,8 @@
 import type { ContextMenuParams, MenuItemConstructorOptions } from 'electron';
 
-export const HELP_URL = 'https://notesploy.com';
-// Address is a placeholder until the support inbox is confirmed.
-export const REPORT_ISSUE_URL = 'mailto:support@notesploy.com';
+export const HELP_URL = 'https://notesploy.com/support';
+// For people who are not signed in. Everybody else has the form in Settings.
+export const FEEDBACK_EMAIL_URL = 'mailto:support@notesploy.com';
 
 export interface AppMenuOptions {
   platform: NodeJS.Platform;
@@ -16,6 +16,8 @@ export interface AppMenuOptions {
   onForward: () => void;
   onFind: () => void;
   onOpenLink: (url: string) => void;
+  onKeyboardShortcuts: () => void;
+  onSendFeedback: () => void;
   onCheckForUpdates?: () => void;
 }
 
@@ -46,7 +48,12 @@ function tidy(
 
 function fileItems(options: AppMenuOptions): MenuItemConstructorOptions[] {
   return [
-    { label: 'Quick capture…', click: () => options.onQuickCapture() },
+    {
+      label: 'Quick capture…',
+      // Works while Notesploy is in front, also when the shortcut for every app is off or taken.
+      accelerator: 'CmdOrCtrl+N',
+      click: () => options.onQuickCapture(),
+    },
     {
       label: 'Offline copy…',
       accelerator: 'CmdOrCtrl+Shift+O',
@@ -70,8 +77,33 @@ function fileItems(options: AppMenuOptions): MenuItemConstructorOptions[] {
       accelerator: 'CmdOrCtrl+P',
       click: () => options.onPrint(),
     },
+    // macOS has it in the app menu. On Windows, Ctrl+Q is too close to Ctrl+W and not expected.
+    ...(options.platform === 'linux'
+      ? [
+          { type: 'separator' as const },
+          {
+            role: 'quit' as const,
+            label: 'Quit Notesploy',
+            accelerator: 'Ctrl+Q',
+          },
+        ]
+      : []),
   ];
 }
+
+// The reload keys people know from their browser on Windows and Linux, as hidden copies.
+const EXTRA_RELOAD_ITEMS = (
+  [
+    ['reload', 'F5'],
+    ['forceReload', 'CmdOrCtrl+F5'],
+  ] as const
+).map(
+  ([role, accelerator]): MenuItemConstructorOptions => ({
+    role,
+    accelerator,
+    visible: false,
+  }),
+);
 
 // More keys for the same zoom actions: '+' typed with Shift, and the number pad. An item has
 // room for one accelerator, so these are hidden copies.
@@ -108,6 +140,7 @@ function viewItems(options: AppMenuOptions): MenuItemConstructorOptions[] {
     { type: 'separator' },
     { role: 'reload' },
     { role: 'forceReload' },
+    ...(isMac ? [] : EXTRA_RELOAD_ITEMS),
     ...(options.isPackaged ? [] : [{ role: 'toggleDevTools' as const }]),
     { type: 'separator' },
     {
@@ -183,8 +216,12 @@ export function buildAppMenuTemplate(
           click: () => options.onOpenLink(HELP_URL),
         },
         {
-          label: 'Report an issue',
-          click: () => options.onOpenLink(REPORT_ISSUE_URL),
+          label: 'Keyboard shortcuts',
+          click: () => options.onKeyboardShortcuts(),
+        },
+        {
+          label: 'Send feedback…',
+          click: () => options.onSendFeedback(),
         },
       ],
     },
