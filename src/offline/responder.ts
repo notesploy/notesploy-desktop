@@ -487,7 +487,7 @@ export function createResponder(deps: ResponderDeps) {
     // success they would go to a note that is not there.
     return failedForm(CAPTURE_KEPT_MESSAGE, {
       kept: true,
-      message: CAPTURE_KEPT_MESSAGE,
+      message: inWords(CAPTURE_KEPT_MESSAGE),
       sourceUrl: sourceUrl ?? '',
       captureKey: id,
     });
