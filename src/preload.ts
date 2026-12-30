@@ -12,6 +12,11 @@ import {
   type CaptureReply,
 } from './capture-page';
 import type { OfflineStatus } from './offline/offline-mode';
+import {
+  connectOfflinePage,
+  OFFLINE_RETRY_CHANNEL,
+  type RetryAnswer,
+} from './offline-page';
 import type { OpenNote } from './offline/open-notes';
 import {
   CONNECTION_LOST_CHANNEL,
@@ -102,6 +107,10 @@ window.addEventListener('DOMContentLoaded', () => {
       ipcRenderer.on(CAPTURE_NOTICE_CHANNEL, (_event, message: string) =>
         show(message),
       ),
+  });
+  connectOfflinePage({
+    retry: (): Promise<RetryAnswer | undefined> =>
+      ipcRenderer.invoke(OFFLINE_RETRY_CHANNEL),
   });
   const root = document.documentElement;
   let last: string | undefined;

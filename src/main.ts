@@ -59,6 +59,7 @@ import {
 import { fetchPublicSource, SOURCE_USER_AGENT } from './fetch-source';
 import { createFetchSourceHandler } from './fetch-source-ipc';
 import { createFindBar, type FindBar } from './find-bar';
+import { watchForFrozenPage, type FrozenPage } from './frozen-page';
 import { createLastPage, isWorkspacePath } from './last-page';
 import { createActiveNotifications } from './notifications';
 import { attachLoadRecovery, type LoadRecovery } from './load-recovery';
@@ -72,6 +73,7 @@ import {
   openSealedFolder,
   type KeyVault,
 } from './offline/sealed-folder';
+import { createOpeningScreen, type OpeningScreen } from './opening-screen';
 import {
   CONNECTION_LOST_CHANNEL,
   KEEP_OPEN_NOTES_CHANNEL,
@@ -525,13 +527,8 @@ function runDesktopApp() {
         const contents = appPage();
         if (contents) await runInPage(contents.mainFrame, refreshScript());
       },
-      onReachable: () => {
-        // The offline page has a timer of its own, but there is no need to wait for it.
-        if (!mainWindowRef || mainWindowRef.isDestroyed()) return;
-        if (mainWindowRef.webContents.getURL().startsWith('data:')) {
-          mainLoad?.(signInRetry.current() ?? startUrl());
-        }
-      },
+      // The offline page has a timer of its own, but there is no need to wait for it.
+      onReachable: () => mainRecovery?.connectionBack(),
       onFrameOutdated: async () => {
         // Only a page nobody has used yet, or not for a while, is loaded again. It looks the same
         // but for the news.
@@ -633,9 +630,8 @@ function runDesktopApp() {
       .catch(() => {});
   });
   ipcMain.on(NETWORK_CHANNEL, (event, up: unknown) => {
-    if (!isFromApp(event)) return;
-    if (up === true) offline?.checkConnection();
-    if (up === false) offline?.connectionLost();
+    if (isFromApp(event) && typeof up === 'boolean')
+      offline?.networkChanged(up);
   });
   ipcMain.on(REVIEW_CHANGES_CHANNEL, (event) => {
     if (isFromApp(event)) void dialogs?.review();
@@ -734,7 +730,9 @@ function runDesktopApp() {
 
   // Loads a page through the recovery wrapper, which arms the stall timer for app pages.
   let mainLoad: ((url: string) => void) | undefined;
+  let mainRecovery: LoadRecovery | undefined;
   let mainWindowRef: BrowserWindow | undefined;
+  let mainFrozenPage: FrozenPage | undefined;
   let findBar: FindBar | undefined;
   // Whether the user has typed, clicked or scrolled in the page since it was loaded.
   let pageUsed = false;
@@ -767,6 +765,33 @@ function runDesktopApp() {
     };
     const timer = setTimeout(show, SHOW_WINDOW_AFTER_MS);
     window.once('ready-to-show', show);
+  }
+
+  // What a window shows while its first page has not come yet.
+  function openingScreenFor(window: BrowserWindow): OpeningScreen {
+    return createOpeningScreen({
+      window,
+      WebContentsView,
+      isDark,
+      backgroundColor: () => PAGE_COLORS[isDark() ? 'dark' : 'light'],
+    });
+  }
+
+  function frozenPageFor(window: BrowserWindow): FrozenPage {
+    return watchForFrozenPage({
+      window,
+      ask: async (box) => {
+        const { response } = await dialog.showMessageBox(window, {
+          type: 'warning',
+          title: 'Notesploy',
+          noLink: true,
+          ...box,
+        });
+        return response;
+      },
+      setTimeout: (callback, ms) => setTimeout(callback, ms),
+      clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
+    });
   }
 
   // A page may have text that is not saved yet. Electron would silently refuse to leave it.
@@ -869,12 +894,18 @@ function runDesktopApp() {
           : new URL('/library', appUrl.origin).href;
       },
       isWebApp: () => runInPage(mainWindow.webContents.mainFrame, IS_WEB_APP),
+      isNetworkUp: () => net.isOnline(),
+      reach: async () => offline?.reach() ?? 'yes',
+      libraryUrl: new URL('/library', appUrl.origin).href,
+      opening: openingScreenFor(mainWindow),
       isDark,
       now: () => Date.now(),
       setTimeout: (callback, ms) => setTimeout(callback, ms),
     });
     mainLoad = recovery.load;
+    mainRecovery = recovery;
     mainWindowRef = mainWindow;
+    mainFrozenPage = frozenPageFor(mainWindow);
 
     const contents = mainWindow.webContents;
     findBar = createFindBar({
@@ -971,7 +1002,10 @@ function runDesktopApp() {
   function focusMainWindow(): BrowserWindow | undefined {
     const window =
       mainWindowRef && !mainWindowRef.isDestroyed() ? mainWindowRef : undefined;
-    if (window) showWindow(window);
+    if (window) {
+      showWindow(window);
+      mainFrozenPage?.windowOpened();
+    }
     return window;
   }
 
@@ -1034,7 +1068,7 @@ function runDesktopApp() {
       captureText === undefined
         ? captureContent(captureUrl)
         : clipboardContent(captureText);
-    captureForm = capturePageUrl(content, isDark());
+    captureForm = capturePageUrl(content, isDark(), net.isOnline());
     captureTyped = false;
     return captureForm;
   }
@@ -1081,6 +1115,9 @@ function runDesktopApp() {
       },
       isWebApp: () =>
         runInPage(captureWindow.webContents.mainFrame, IS_WEB_APP),
+      isNetworkUp: () => net.isOnline(),
+      reach: async () => offline?.reach() ?? 'yes',
+      opening: openingScreenFor(captureWindow),
       isDark,
       now: () => Date.now(),
       setTimeout: (callback, ms) => setTimeout(callback, ms),
