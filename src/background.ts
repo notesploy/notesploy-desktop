@@ -36,8 +36,11 @@ export interface BackgroundLifecycleOptions {
   // Whether a tray icon exists to bring the window back. Read when a close happens, because the
   // tray is created after the first window. Defaults to true.
   hasTray?: () => boolean;
-  // Called once, the first time a window is hidden to the tray on Windows or Linux.
-  onFirstHide?: () => void;
+  // Whether the user wants the app to go on without its window (Windows and Linux). Defaults to true.
+  keepRunning?: () => boolean;
+  // Called when a window is hidden to the tray on Windows or Linux, until the user has seen why.
+  // `shown` says that they have: a hint that never appeared does not count.
+  onFirstHide?: (shown: () => void) => void;
   // The caller persists the "hint already shown" flag.
   hasShownHint?: () => boolean;
   setShownHint?: () => void;
@@ -57,6 +60,7 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions) {
   let quitting = false;
   let current: LifecycleWindow | undefined;
   const hasTray = options.hasTray ?? (() => true);
+  const keepRunning = options.keepRunning ?? (() => true);
 
   // Called when the app really quits: app 'before-quit' (macOS, Windows and Linux menu Quit),
   // the updater's 'before-quit-for-update', or a Windows shutdown, restart or log-off.
@@ -78,9 +82,9 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions) {
     window.on('session-end', () => markQuitting());
     window.on('close', (event) => {
       if (quitting) return;
-      // Without a tray there is no way back to a hidden window on Windows or Linux, so quit.
-      // macOS keeps the window hidden: the dock icon brings it back.
-      if (!hasTray() && options.platform !== 'darwin') {
+      // Without a tray there is no way back to a hidden window on Windows or Linux, so quit. The
+      // user can also ask for it. macOS keeps the window hidden: the dock icon brings it back.
+      if ((!hasTray() || !keepRunning()) && options.platform !== 'darwin') {
         markQuitting();
         options.app.quit();
         return;
@@ -92,8 +96,7 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions) {
         TRAY_HINT_PLATFORMS.has(options.platform) &&
         !options.hasShownHint?.()
       ) {
-        options.setShownHint?.();
-        options.onFirstHide?.();
+        options.onFirstHide?.(() => options.setShownHint?.());
       }
     });
   }

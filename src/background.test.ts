@@ -194,10 +194,46 @@ describe('createBackgroundLifecycle', () => {
     expect(quit).not.toHaveBeenCalled();
   });
 
-  it('shows the tray hint only once on Windows and Linux', () => {
+  it('quits on close when the user has chosen that', () => {
+    const { app, quit } = fakeApp();
+    let keep = true;
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'win32',
+      app,
+      keepRunning: () => keep,
+    });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    close();
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(quit).not.toHaveBeenCalled();
+    keep = false;
+    expect(close().preventDefault).not.toHaveBeenCalled();
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('always keeps running on macOS', () => {
+    const { app, quit } = fakeApp();
+    const lifecycle = createBackgroundLifecycle({
+      platform: 'darwin',
+      app,
+      keepRunning: () => false,
+    });
+    const { win, close } = fakeWindow();
+    lifecycle.attach(win);
+    close();
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(quit).not.toHaveBeenCalled();
+  });
+
+  it('shows the tray hint until it was really shown, and then no more', () => {
     const { app } = fakeApp();
     let shown = false;
-    const onFirstHide = vi.fn();
+    // Notifications are switched off the first time.
+    const onFirstHide = vi
+      .fn((seen: () => void) => seen())
+      .mockImplementationOnce(() => {});
     const lifecycle = createBackgroundLifecycle({
       platform: 'linux',
       app,
@@ -213,7 +249,7 @@ describe('createBackgroundLifecycle', () => {
     close();
     close();
     expect(win.hide).toHaveBeenCalledTimes(3);
-    expect(onFirstHide).toHaveBeenCalledTimes(1);
+    expect(onFirstHide).toHaveBeenCalledTimes(2);
     expect(shown).toBe(true);
   });
 
