@@ -2,7 +2,12 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createOutbox, type NoteEdit, type Outbox } from './outbox';
+import {
+  CHANGED_IN_OTHER_WINDOW,
+  createOutbox,
+  type NoteEdit,
+  type Outbox,
+} from './outbox';
 import {
   openSealedFolder,
   type KeyVault,
@@ -50,7 +55,12 @@ async function start(
 function type(
   outbox: Outbox,
   text: string,
-  { owner = 'anna', noteId = 'n1', baseRevision = 5 } = {},
+  {
+    owner = 'anna',
+    noteId = 'n1',
+    baseRevision = 5,
+    from = undefined as string | undefined,
+  } = {},
 ) {
   time += 1_000;
   return outbox.putNote({
@@ -60,6 +70,7 @@ function type(
     baseRevision,
     text,
     attempted: [`hash of ${text}`],
+    from: from && `hash of ${from}`,
   });
 }
 
@@ -102,6 +113,66 @@ describe('createOutbox', () => {
       '<https://example.com/a>',
       'other note',
     ]);
+  });
+
+  describe('with the same note open in two windows', () => {
+    const notes = (outbox: Outbox) => outbox.items('anna') as NoteEdit[];
+
+    it('goes on with one entry while each window has seen the other’s text', async () => {
+      const { outbox } = await start();
+      await type(outbox, 'a', { from: 'server' });
+      await type(outbox, 'a b', { from: 'a' });
+      await type(outbox, 'a b c', { from: 'a b' });
+      expect(texts(outbox)).toEqual(['a b c']);
+      expect(notes(outbox)[0].state).toBe('waiting');
+    });
+
+    it('keeps both texts when one has not', async () => {
+      const { outbox } = await start();
+      await type(outbox, 'from the first', { from: 'server' });
+      await type(outbox, 'from the second', { from: 'server' });
+      expect(notes(outbox)).toMatchObject([
+        { text: 'from the first', state: 'waiting' },
+        {
+          text: 'from the second',
+          state: 'conflict',
+          reason: CHANGED_IN_OTHER_WINDOW,
+          otherText: 'from the first',
+        },
+      ]);
+    });
+
+    it('asks once, however long both go on typing', async () => {
+      const { outbox } = await start();
+      await type(outbox, 'first', { from: 'server' });
+      await type(outbox, 'second', { from: 'server' });
+      await type(outbox, 'first, more', { from: 'first' });
+      await type(outbox, 'second, more', { from: 'second' });
+      // The first one has been sent meanwhile.
+      await outbox.noteSaved('note:anna:n1', 'first, more', 6);
+      await type(outbox, 'second, even more', { from: 'second, more' });
+      expect(texts(outbox)).toEqual(['second, even more']);
+      expect(notes(outbox)[0].state).toBe('conflict');
+    });
+
+    it('does not take what the other window saved for its own', async () => {
+      const { outbox } = await start();
+      await type(outbox, 'first', { from: 'server' });
+      await outbox.noteSaved('note:anna:n1', 'first', 6);
+      await type(outbox, 'second', { from: 'server' });
+      // The sender then asks when the server has any other text than the one of revision 5.
+      expect(notes(outbox)).toMatchObject([
+        { text: 'second', state: 'waiting', retried: true },
+      ]);
+    });
+
+    it('takes a text that the window has seen for its own', async () => {
+      const { outbox } = await start();
+      await type(outbox, 'first', { from: 'server' });
+      await outbox.noteSaved('note:anna:n1', 'first', 6);
+      await type(outbox, 'first, more', { from: 'first' });
+      expect(notes(outbox)[0].retried).toBeUndefined();
+    });
   });
 
   it('keeps one entry per note, with the revision it began with', async () => {

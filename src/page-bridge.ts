@@ -34,7 +34,8 @@ export interface PageBridge {
    * instead, if any of them has a newer version that the user has not seen (open-notes.ts).
    */
   keepOpenNotes(page: string, notes: OpenNote[]): Promise<string | undefined>;
-  notify(title: string, body: string): void;
+  /** `path` is the page that a click on the notification opens. */
+  notify(title: string, body: string, path?: string): void;
 }
 
 /**
@@ -50,6 +51,7 @@ export function installPageBridge(bridge: PageBridge): void {
   const READ_TIMEOUT_MS = 6_000;
   const SAVE_TIMEOUT_MS = 15_000;
   const TRIED_HEADER = 'x-notesploy-tried';
+  const FROM_HEADER = 'x-notesploy-from';
   const KEPT_HEADER = 'x-notesploy-kept';
   const NOTE_PAGE = /\/(?:t|threads)\/[^/]+\.data$/;
   const OPEN_EDITOR = '.rich-note-editor-content[contenteditable="true"]';
@@ -65,9 +67,10 @@ export function installPageBridge(bridge: PageBridge): void {
   // somebody's change.
   const sent = new Map<string, { hash: string; revision: number }[]>();
   // What this page has last saved of each note. `keptAt` is set while only this computer has it.
+  // `over` is the text that the page had read by then: once it reads another, that one is newer.
   const saved = new Map<
     string,
-    { text: string; revision: number; keptAt?: number }
+    { text: string; revision: number; over?: string; keptAt?: number }
   >();
   let leaving = false;
   window.addEventListener('beforeunload', (event) => {
@@ -116,12 +119,17 @@ export function installPageBridge(bridge: PageBridge): void {
 
     const method = (init?.method ?? request?.method ?? 'GET').toUpperCase();
     const signal = init?.signal ?? request?.signal;
+    // The hash of the version that a note edit began with.
+    let from: string | undefined;
     // A Request can be used once, so every try gets its own.
     const send = (tried?: string) => {
       const again = request ? request.clone() : input;
-      if (tried === undefined) return nativeFetch(again, init);
+      if (tried === undefined && from === undefined) {
+        return nativeFetch(again, init);
+      }
       const headers = new Headers(init?.headers ?? request?.headers);
-      headers.set(TRIED_HEADER, tried);
+      if (tried !== undefined) headers.set(TRIED_HEADER, tried);
+      if (from !== undefined) headers.set(FROM_HEADER, from);
       return nativeFetch(again, { ...init, headers });
     };
     if (method === 'GET') {
@@ -154,6 +162,8 @@ export function installPageBridge(bridge: PageBridge): void {
     const revision = Number(form.get('expectedRevision'));
     // Not available on a plain http address, which only a development run can have.
     const own = crypto.subtle ? await hash(text) : '';
+    const shown = shownNote(noteId);
+    if (own && shown) from = await hash(shown.text);
     const before = (sent.get(noteId) ?? []).filter((one) => one.hash !== own);
     const all = own ? [...before, { hash: own, revision }] : before;
     sent.set(noteId, all.slice(-TEXTS_REMEMBERED));
@@ -177,10 +187,9 @@ export function installPageBridge(bridge: PageBridge): void {
     };
   }
 
-  /** The version of a note that its editor began with, or that this page has saved since. */
-  function shownNote(noteId: string) {
-    let shown: { text: string; revision: number } | undefined =
-      saved.get(noteId);
+  /** The latest version of a note that this page has read. */
+  function readNote(noteId: string) {
+    let latest: { text: string; revision: number } | undefined;
     const { __reactRouterDataRouter: router } = window as {
       __reactRouterDataRouter?: { state?: { loaderData?: object } };
     };
@@ -189,9 +198,21 @@ export function installPageBridge(bridge: PageBridge): void {
       if (!Array.isArray(notes)) continue;
       const read = notes.find((note) => note?.id === noteId);
       if (typeof read?.text !== 'string') continue;
-      if (!shown || read.revision > shown.revision) shown = read;
+      if (!latest || read.revision > latest.revision) latest = read;
     }
-    return shown;
+    return latest;
+  }
+
+  /** The version of a note that its editor began with, or that this page has saved since. */
+  function shownNote(noteId: string) {
+    const read = readNote(noteId);
+    const own = saved.get(noteId);
+    if (!read || !own) return read ?? own;
+    const isNewer =
+      read.revision > own.revision ||
+      // What is kept on this computer does not raise the revision, in another window either.
+      (read.revision === own.revision && read.text !== own.over);
+    return isNewer ? read : own;
   }
 
   function openNotes(): OpenNote[] {
@@ -276,10 +297,16 @@ export function installPageBridge(bridge: PageBridge): void {
     // Any other success is a way to the sign-in page.
     if (!kind.note || response.status !== 200) return response;
     const { noteId, text, revision } = kind.note;
+    const over = readNote(noteId)?.text;
     if (response.headers.has(KEPT_HEADER)) {
-      saved.set(noteId, { text, revision: revision - 1, keptAt: Date.now() });
+      saved.set(noteId, {
+        text,
+        revision: revision - 1,
+        over,
+        keptAt: Date.now(),
+      });
     } else {
-      saved.set(noteId, { text, revision });
+      saved.set(noteId, { text, revision, over });
       bridge.noteSaved(kind.note);
     }
     return response;
@@ -332,13 +359,43 @@ export function installPageBridge(bridge: PageBridge): void {
     return response ?? first;
   }
 
+  /** The page says here where a click on its notification leads. */
+  const hasPath = (options?: NotificationOptions) =>
+    typeof options?.data?.path === 'string';
+
+  function notify(title: string, options?: NotificationOptions): void {
+    const text = [String(title), String(options?.body ?? '')] as const;
+    if (hasPath(options)) bridge.notify(...text, options?.data.path);
+    else bridge.notify(...text);
+  }
+
   // Electron has no notifications from service workers, which is what the web app uses.
   const registration = window.ServiceWorkerRegistration?.prototype;
   if (registration) {
     registration.showNotification = function showNotification(title, options) {
-      bridge.notify(String(title), String(options?.body ?? ''));
+      notify(title, options);
       return Promise.resolve();
     };
+  }
+
+  // One that says where a click leads is the shell's, too: it can bring its window to the front.
+  const NativeNotification = window.Notification;
+  if (NativeNotification) {
+    window.Notification = new Proxy(NativeNotification, {
+      construct(native, [title, options]: [string, NotificationOptions?]) {
+        if (!hasPath(options) || native.permission !== 'granted') {
+          return new native(title, options);
+        }
+        notify(title, options);
+        // The page may listen to it or close it, as with any other.
+        return Object.assign(new EventTarget(), {
+          title: String(title),
+          body: String(options?.body ?? ''),
+          data: options?.data,
+          close() {},
+        });
+      },
+    });
   }
 }
 
@@ -356,15 +413,24 @@ export function parseSavedNote(value: unknown): SavedNote | undefined {
 export interface NotificationRequest {
   title: string;
   body: string;
+  /** Not checked yet: it may be any address inside Notesploy, or none at all. */
+  path?: string;
 }
+
+const MAX_PATH_LENGTH = 512;
 
 /** Checks a notification from the page and keeps it to a sensible length. */
 export function parseNotification(
   value: unknown,
 ): NotificationRequest | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
-  const { title, body } = value as { title?: unknown; body?: unknown };
+  const { title, body, path } = value as Record<string, unknown>;
   if (typeof title !== 'string' || typeof body !== 'string') return undefined;
   if (title.trim() === '') return undefined;
-  return { title: title.slice(0, 100), body: body.slice(0, 300) };
+  const request = { title: title.slice(0, 100), body: body.slice(0, 300) };
+  const isPath =
+    typeof path === 'string' &&
+    path.length <= MAX_PATH_LENGTH &&
+    /^\/(?![/\\])/.test(path);
+  return isPath ? { ...request, path } : request;
 }

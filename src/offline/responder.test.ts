@@ -7,6 +7,7 @@ import {
   createResponder,
   createThreadLookup,
   EDIT_KEPT_MESSAGE,
+  FROM_HEADER,
   KEPT_HEADER,
   OFFLINE_MESSAGE,
   TRIED_HEADER,
@@ -158,14 +159,22 @@ async function setup(mode: ResponderMode = 'offline') {
         body: new URLSearchParams(fields),
       }),
     );
-  const saveNote = (text: string, fields: Record<string, string> = {}) =>
-    submit(`/library/t/${THREAD}.data`, {
-      intent: 'note',
-      noteId: NOTE,
-      expectedRevision: '3',
-      text,
-      ...fields,
-    });
+  const saveNote = (
+    text: string,
+    fields: Record<string, string> = {},
+    headers: Record<string, string> = {},
+  ) =>
+    submit(
+      `/library/t/${THREAD}.data`,
+      {
+        intent: 'note',
+        noteId: NOTE,
+        expectedRevision: '3',
+        text,
+        ...fields,
+      },
+      headers,
+    );
   /** Every note as the page reads it. */
   const notes = async (
     path = `/library/t/${THREAD}.data`,
@@ -710,6 +719,18 @@ describe('note edits', () => {
       ]);
     },
   );
+
+  it('keeps both texts when a second window changes the note it had open before', async () => {
+    const app = await setup('offline');
+    await storeNote(app);
+    const from = { [FROM_HEADER]: 'hash of Green tea' };
+    await app.saveNote('Oolong', {}, from);
+    await app.saveNote('Rooibos', {}, from);
+    expect(app.outbox.items(ANNA)).toMatchObject([
+      { state: 'waiting', text: 'Oolong' },
+      { state: 'conflict', text: 'Rooibos', otherText: 'Oolong' },
+    ]);
+  });
 
   it('show the newest text of each note', async () => {
     const app = await setup();

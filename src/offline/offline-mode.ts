@@ -26,6 +26,7 @@ import {
 import {
   createResponder,
   createThreadLookup,
+  FROM_HEADER,
   TRIED_HEADER,
   type ResponderMode,
 } from './responder';
@@ -112,6 +113,8 @@ export interface OfflineModeOptions {
   onFrameOutdated(): Promise<boolean>;
   /** The page asked for something that needs a connection, and stays as it is. */
   onRefused(): void;
+  /** A page has saved a note edit on this computer. Other windows still show the text before it. */
+  onNoteKept?(): void;
   onStatus(status: OfflineStatus): void;
   /** The copy was deleted because the account signed out or changed. */
   onSignedOut(): void;
@@ -142,6 +145,8 @@ const SYNC_AFTER_CHANGE_MS = 20_000;
 const SYNC_AFTER_SETTINGS_MS = 1_000;
 // Until the app can open without a connection, a run that failed is not left for long.
 const SYNC_UNTIL_USABLE_MS = 60_000;
+// More than there can be windows that are loading at the same time.
+const PENDING_PATHS = 10;
 
 type Mode = 'online' | ResponderMode;
 
@@ -175,7 +180,8 @@ export function createOfflineMode(options: OfflineModeOptions) {
   let reader: string | undefined;
   // Raised whenever the session cookie changes, so older work for another sign-in stops.
   let signIn = 0;
-  let pendingPath: string | undefined;
+  // Pages to open once the Library has loaded, the latest last. Several windows can be loading.
+  let pendingPaths: string[] = [];
   let openedFrame: string | undefined;
   // The same for a Library that was served from the copy and is not on screen yet.
   let servedFrame: string | undefined;
@@ -354,6 +360,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
     if (ours && (changes || original.headers.has(TRIED_HEADER))) {
       const headers = new Headers(original.headers);
       headers.delete(TRIED_HEADER);
+      headers.delete(FROM_HEADER);
       if (changes) headers.set('Origin', appOrigin);
       forwarded = new Request(original, { headers });
     }
@@ -389,7 +396,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
       if (connection.isOnline()) await new Promise(() => {});
     },
     openAfterLibrary: (path) => {
-      pendingPath = path;
+      pendingPaths = [...pendingPaths, path].slice(-PENDING_PATHS);
     },
     libraryServed: () => {
       servedFrame = copy.tag(LIBRARY_DOCUMENT);
@@ -401,6 +408,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
       await session.cookies.flushStore();
     },
     noteKept() {
+      options.onNoteKept?.();
       hold();
       if (!connection.isOnline()) return;
       settleMode();
@@ -468,7 +476,7 @@ export function createOfflineMode(options: OfflineModeOptions) {
   /** Deletes the copy. Unsent changes stay, encrypted and hidden, until their owner is back. */
   async function forget(): Promise<void> {
     reader = undefined;
-    pendingPath = undefined;
+    pendingPaths = [];
     openedFrame = undefined;
     settleMode();
     await copy.clear();
@@ -774,12 +782,21 @@ export function createOfflineMode(options: OfflineModeOptions) {
       return true;
     },
 
-    /** The first page is on screen (or failed): go on with the network from here. */
-    opened(): void {
+    /**
+     * The first page is on screen (or failed): go on with the network from here. Only the frame of
+     * the main window is watched (onFrameOutdated).
+     */
+    opened(isMainWindow = true): void {
       // Where the page came from counts, not what the mode has become while it was loading.
       const served = servedFrame;
       servedFrame = undefined;
       if (mode === 'offline') return;
+      if (!isMainWindow) {
+        if (served === undefined) return;
+        pagesAreOld = true;
+        void sendNotes();
+        return;
+      }
       if (served !== undefined) {
         openedFrame = served;
         pagesAreOld = true;
@@ -878,10 +895,15 @@ export function createOfflineMode(options: OfflineModeOptions) {
     /** Whether a page that failed to load can be shown from the copy instead. */
     canShowPages: () => reader !== undefined && copy.has(LIBRARY_DOCUMENT),
 
-    /** The page to open inside the app now that the Library has loaded. */
-    takePendingPath(): string | undefined {
-      const path = pendingPath;
-      pendingPath = undefined;
+    /**
+     * The page to open inside a window now that the Library has loaded in it. `asked` are the
+     * addresses this window has asked for; without them, it is the latest of all.
+     */
+    takePendingPath(asked?: readonly string[]): string | undefined {
+      const isAsked = (path: string) =>
+        asked === undefined || asked.includes(path.split('#')[0]);
+      const path = pendingPaths.findLast(isAsked);
+      pendingPaths = pendingPaths.filter((one) => !isAsked(one));
       return path;
     },
 

@@ -33,6 +33,8 @@ export interface NoteEdit extends ItemBase {
   otherText?: string;
   /** Sent again by the user after it had been set aside, so there may be newer text by now. */
   retried?: boolean;
+  /** In conflict with a text from another window of this app. */
+  otherWindow?: true;
 }
 
 /** `id` is the idempotency key, so sending twice within a day saves once. */
@@ -54,6 +56,8 @@ export type OutboxItem = NoteEdit | Capture;
 interface OwnSave {
   revision: number;
   at: number;
+  /** Of the text that was saved. */
+  hash?: string;
 }
 
 interface Contents {
@@ -61,6 +65,9 @@ interface Contents {
   items: OutboxItem[];
   saves: Record<string, OwnSave>;
 }
+
+export const CHANGED_IN_OTHER_WINDOW =
+  'This note was also changed in another window.';
 
 const FILE = /^items(?:-|$)/;
 const SAVES_KEPT_MS = 24 * 60 * 60_000;
@@ -166,8 +173,15 @@ export function createOutbox({
     get: (id: string) => contents.items.find((item) => item.id === id),
     ownSave: (noteId: string) => contents.saves[noteId],
 
-    /** One entry per note: a later edit replaces the text and keeps the revision it began from. */
-    putNote(edit: {
+    /**
+     * One entry per note: a later edit replaces the text and keeps the revision it began from. But
+     * only if it was made on top of that text. Another window may have been open on the note for
+     * longer than that, and then both texts are kept for the user to decide.
+     */
+    putNote({
+      from,
+      ...edit
+    }: {
       owner: string;
       threadId: string;
       noteId: string;
@@ -175,24 +189,57 @@ export function createOutbox({
       text: string;
       /** This text and earlier ones that the page may have sent before the connection failed. */
       attempted: readonly string[];
+      /** Hash of the text that the edit began with, if the page says so. */
+      from?: string;
     }): Promise<void> {
       const id = `note:${edit.owner}:${edit.noteId}`;
+      const knows = (textHash: string) =>
+        from === undefined ||
+        from === textHash ||
+        edit.attempted.includes(textHash);
       return commit((draft) => {
         const existing = draft.items.find((item) => item.id === id);
-        if (existing?.kind === 'note') {
-          existing.text = edit.text;
-          existing.queuedAt = now();
-          addAttempts(existing, edit.attempted);
+        const other =
+          existing?.kind === 'note' && !knows(hash(existing.text))
+            ? existing
+            : undefined;
+        // Typing went on in the window whose text has been put beside the other one.
+        const beside = draft.items.find(
+          (item): item is NoteEdit =>
+            item.kind === 'note' &&
+            item.state === 'conflict' &&
+            item.owner === edit.owner &&
+            item.noteId === edit.noteId &&
+            item.otherWindow === true &&
+            from !== undefined &&
+            knows(hash(item.text)),
+        );
+        const same = beside ?? (other ? undefined : existing);
+        if (same?.kind === 'note') {
+          same.text = edit.text;
+          same.queuedAt = now();
+          addAttempts(same, edit.attempted);
           return;
         }
-        draft.items.push({
+        const item: NoteEdit = {
           ...edit,
           attempted: [...edit.attempted],
           kind: 'note',
           id,
           queuedAt: now(),
           state: 'waiting',
-        });
+        };
+        if (other) {
+          item.id = `${id}:${randomUUID()}`;
+          item.state = 'conflict';
+          item.reason = CHANGED_IN_OTHER_WINDOW;
+          item.otherText = other.text;
+          item.otherWindow = true;
+        }
+        const last = draft.saves[edit.noteId];
+        // That save came from another window, and is no reason to replace what it saved.
+        if (last?.hash !== undefined && !knows(last.hash)) item.retried = true;
+        draft.items.push(item);
       });
     },
 
@@ -281,7 +328,11 @@ export function createOutbox({
       return commit((draft) => {
         const item = draft.items.find((candidate) => candidate.id === id);
         if (item?.kind !== 'note') return;
-        draft.saves[item.noteId] = { revision, at: now() };
+        draft.saves[item.noteId] = {
+          revision,
+          at: now(),
+          hash: hash(sentText),
+        };
         if (item.text === sentText) {
           draft.items = draft.items.filter((candidate) => candidate !== item);
         } else {

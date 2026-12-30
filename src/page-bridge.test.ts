@@ -6,7 +6,7 @@ import {
   parseSavedNote,
   type PageBridge,
 } from './page-bridge';
-import { KEPT_HEADER, TRIED_HEADER } from './offline/responder';
+import { FROM_HEADER, KEPT_HEADER, TRIED_HEADER } from './offline/responder';
 
 const ORIGIN = 'https://app.notesploy.com';
 const NOTE = '/library/t/11111111-1111-4111-8111-111111111111.data';
@@ -32,12 +32,21 @@ function setup(options: { local?: boolean } = {}) {
       return Promise.reject(new Error('Electron shows none of these.'));
     }
   }
+  const native = vi.fn();
+  class Notification {
+    static permission = 'granted';
+    static requestPermission = async () => 'granted';
+    constructor(title: string, options?: object) {
+      native(title, options);
+    }
+  }
   const page = {
     location: { href: `${ORIGIN}/library`, origin: ORIGIN },
     addEventListener:
       vi.fn<(name: string, listener: (event: object) => void) => void>(),
     fetch: network as typeof fetch,
     ServiceWorkerRegistration,
+    Notification,
   };
   vi.stubGlobal('window', page);
   vi.stubGlobal('document', {
@@ -45,7 +54,7 @@ function setup(options: { local?: boolean } = {}) {
       editor.isOpen ? { closest: () => ({ getAttribute: () => 'n' }) } : null,
   });
   installPageBridge(bridge);
-  return { page, network, bridge, editor };
+  return { page, network, bridge, editor, native };
 }
 
 const headersOf = ([input, init]: Parameters<typeof fetch>) =>
@@ -377,6 +386,28 @@ describe('installPageBridge', () => {
       });
     });
 
+    it('says which version each edit began with', async () => {
+      const { page, network } = reading('Tea', 4);
+      const from = () => headersOf(network.mock.lastCall!).get(FROM_HEADER);
+      const sha256 = (text: string) =>
+        createHash('sha256').update(text).digest('hex');
+      network.mockImplementation(async () => kept());
+      await page.fetch(NOTE, edit('Green tea', '4'));
+      expect(from()).toBe(sha256('Tea'));
+      await page.fetch(NOTE, edit('Green tea, hot', '4'));
+      expect(from()).toBe(sha256('Green tea'));
+      // The page reads the note again. Another window has changed it on this computer meanwhile.
+      const { state } = (
+        page as unknown as {
+          __reactRouterDataRouter: { state: { loaderData: object } };
+        }
+      ).__reactRouterDataRouter;
+      const notes = [{ id: 'n', text: 'Black tea', revision: 4 }];
+      state.loaderData = { 'routes/library.thread': { thread: { notes } } };
+      await page.fetch(NOTE, edit('Black tea, cold', '4'));
+      expect(from()).toBe(sha256('Black tea'));
+    });
+
     it('counts the one that has just been closed, once', async () => {
       const { page, network, bridge } = reading('Tea', 4);
       network.mockImplementationOnce(async () => kept());
@@ -484,6 +515,35 @@ describe('installPageBridge', () => {
     const registration = new page.ServiceWorkerRegistration();
     await registration.showNotification('Notesploy', { body: 'Ready.' });
     expect(bridge.notify).toHaveBeenCalledWith('Notesploy', 'Ready.');
+    await registration.showNotification('Notesploy', {
+      body: 'Ready.',
+      data: { path: '/threads/1' },
+    });
+    expect(bridge.notify).toHaveBeenLastCalledWith(
+      'Notesploy',
+      'Ready.',
+      '/threads/1',
+    );
+  });
+
+  it('takes over notifications that say where they lead, and no others', () => {
+    const { page, bridge, native } = setup();
+    const options = { body: 'Ready.', data: { path: '/threads/1' } };
+    const shown = new page.Notification('Tea', options);
+    expect(shown).toBeInstanceOf(EventTarget);
+    expect(bridge.notify.mock.calls).toEqual([['Tea', 'Ready.', '/threads/1']]);
+    expect(native).not.toHaveBeenCalled();
+    new page.Notification('Tea', { body: 'Ready.' });
+    expect(native).toHaveBeenCalledWith('Tea', { body: 'Ready.' });
+    expect(bridge.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not get around a permission that was not given', () => {
+    const { page, bridge } = setup();
+    expect(page.Notification.permission).toBe('granted');
+    page.Notification.permission = 'denied';
+    new page.Notification('Tea', { data: { path: '/threads/1' } });
+    expect(bridge.notify).not.toHaveBeenCalled();
   });
 });
 
@@ -513,6 +573,29 @@ describe('parseNotification', () => {
     const parsed = parseNotification({ title: long, body: long });
     expect(parsed?.title).toHaveLength(100);
     expect(parsed?.body).toHaveLength(300);
+  });
+
+  it('passes on a path inside Notesploy, and nothing else as one', () => {
+    const parsed = (path: unknown) =>
+      parseNotification({ title: 'Tea', body: '', path });
+    expect(parsed('/threads/1?x=1#y')).toEqual({
+      title: 'Tea',
+      body: '',
+      path: '/threads/1?x=1#y',
+    });
+    for (const path of [
+      undefined,
+      1,
+      '',
+      'threads/1',
+      '//evil.example/x',
+      '/\\evil.example/x',
+      'https://evil.example',
+      'javascript:alert(1)',
+      `/${'x'.repeat(600)}`,
+    ]) {
+      expect(parsed(path)).toEqual({ title: 'Tea', body: '' });
+    }
   });
 
   it.each([null, 'text', {}, { title: 1, body: '' }, { title: ' ', body: '' }])(

@@ -83,6 +83,8 @@ export const UNCERTAIN_MESSAGE =
 export const TRIED_HEADER = 'x-notesploy-tried';
 /** On answers to a save that is kept here, and not on the server yet. */
 export const KEPT_HEADER = 'x-notesploy-kept';
+/** On a note edit: the hash of the version it began with. Another window may have changed it since. */
+export const FROM_HEADER = 'x-notesploy-from';
 
 const CAPTURE_KEY = /^[\x21-\x7e]{1,200}$/;
 const NOTE_LIMIT = 50_000;
@@ -373,6 +375,7 @@ export function createResponder(deps: ResponderDeps) {
     path: string,
     form: URLSearchParams,
     tried: readonly string[],
+    from: string | undefined,
   ) {
     const owner = deps.author();
     const noteId = form.get('noteId') ?? '';
@@ -397,6 +400,7 @@ export function createResponder(deps: ResponderDeps) {
         baseRevision: revision,
         text,
         attempted: [...tried, deps.hash(text)],
+        from,
       });
     } catch {
       return failedForm(OFFLINE_MESSAGE);
@@ -488,7 +492,12 @@ export function createResponder(deps: ResponderDeps) {
     const intent = form.get('intent');
     const tried = request.headers.get(TRIED_HEADER);
     if (intent === 'note') {
-      return keepNoteEdit(path, form, tried?.split(',').filter(Boolean) ?? []);
+      return keepNoteEdit(
+        path,
+        form,
+        tried?.split(',').filter(Boolean) ?? [],
+        request.headers.get(FROM_HEADER) ?? undefined,
+      );
     }
     if (sending) {
       // A capture has a key of its own, and nobody can sign out twice. Anything else might be
