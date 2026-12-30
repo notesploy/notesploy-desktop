@@ -27,6 +27,7 @@ const changes = (count: number) =>
   `${count} ${count === 1 ? 'change' : 'changes'}`;
 
 const SHOW_COPY = 'Show offline copy';
+const SHOW_MORE = 'Click for details.';
 
 /** What to show, or undefined when everything is in order. */
 export function pillFor(
@@ -34,21 +35,40 @@ export function pillFor(
   now = Date.now(),
 ): Pill | undefined {
   const { offline, networkUp, waiting, attention, nextTryAt } = status;
+  const { signInToSend = 0 } = status;
+  const isOne = attention === 1;
+  if (signInToSend > 0) {
+    const one = signInToSend === 1;
+    return {
+      state: 'attention',
+      text: `${changes(signInToSend)} ${one ? 'is' : 'are'} waiting. Sign in to send ${one ? 'it' : 'them'}.`,
+      short: `${signInToSend} waiting · Sign in`,
+      title: 'Show what this means',
+    };
+  }
+  if (offline && attention > 0) {
+    return {
+      state: 'offline',
+      text: `${connectionProblem(networkUp)} · ${changes(attention)} ${isOne ? 'needs' : 'need'} your attention`,
+      short: `${networkUp ? 'Can’t connect' : 'Offline'} · ${attention} to review`,
+      title: `${nextTry(nextTryAt, now)} ${SHOW_MORE}`,
+    };
+  }
   if (offline) {
     const unsent = waiting > 0;
     return {
       state: 'offline',
       text: `${connectionProblem(networkUp)}${unsent ? ` · ${changes(waiting)} waiting` : ''}`,
       short: `${networkUp ? 'Can’t connect' : 'Offline'}${unsent ? ` · ${waiting} waiting` : ''}`,
-      title: `${nextTry(nextTryAt, now)} ${SHOW_COPY}`,
+      title: `${nextTry(nextTryAt, now)} ${SHOW_MORE}`,
     };
   }
   if (attention > 0) {
     return {
       state: 'attention',
-      text: `${changes(attention)} ${attention === 1 ? 'needs' : 'need'} your attention · Review`,
+      text: `${changes(attention)} ${isOne ? 'needs' : 'need'} your attention · Review`,
       short: `${changes(attention)} · Review`,
-      title: attention === 1 ? 'Review this change' : 'Review these changes',
+      title: isOne ? 'Review this change' : 'Review these changes',
     };
   }
   if (waiting > 0 && nextTryAt !== undefined && nextTryAt > now) {
@@ -56,7 +76,7 @@ export function pillFor(
       state: 'paused',
       text: `${changes(waiting)} not sent yet`,
       short: `${waiting} not sent yet`,
-      title: `${nextTry(nextTryAt, now)} ${SHOW_COPY}`,
+      title: `${nextTry(nextTryAt, now)} ${SHOW_MORE}`,
     };
   }
   if (waiting > 0) {

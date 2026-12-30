@@ -256,7 +256,10 @@ describe('the words for a missing connection', () => {
     ]) {
       expect(messageFor(message, false)).toBe(message);
       expect(messageFor(message)).toBe(message);
-      expect(messageFor(message, true)).toMatch(/^Can’t reach Notesploy/);
+      expect(messageFor(message, true)).toMatch(
+        /^Can’t reach Notesploy|when Notesploy can be reached/,
+      );
+      expect(messageFor(message, true)).not.toContain('online');
     }
     // This one says only what is known.
     expect(messageFor(UNCERTAIN_MESSAGE, true)).toBe(UNCERTAIN_MESSAGE);

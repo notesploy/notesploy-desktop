@@ -13,6 +13,7 @@ export const OFFLINE_STATUS_CHANNEL = 'notesploy:offline-status';
 export const REVIEW_CHANGES_CHANNEL = 'notesploy:review-changes';
 export const STORED_NOTE_CHANNEL = 'notesploy:stored-note';
 export const REFRESH_PAGE_CHANNEL = 'notesploy:refresh-page';
+export const SIGN_OUT_CHANNEL = 'notesploy:sign-out';
 
 export interface SavedNote {
   /** Where the save was posted to. */
@@ -45,6 +46,11 @@ export interface PageBridge {
   keepOpenNotes(page: string, notes: OpenNote[]): Promise<string | undefined>;
   /** `path` is the page that a click on the notification opens. */
   notify(title: string, body: string, path?: string): void;
+  /**
+   * The user wants to sign out, which hides what has not been sent. Resolves to the answer for the
+   * page when they stay after all, and to nothing when the sign-out may go on.
+   */
+  signOut(): Promise<string | undefined>;
 }
 
 /**
@@ -106,6 +112,7 @@ export function installPageBridge(bridge: PageBridge): void {
     opens?: string;
     /** A note edit or a capture: whatever goes wrong, the text must not be lost. */
     isSave: boolean;
+    isSignOut?: boolean;
     timeout: number;
     signal: AbortSignal | null | undefined;
     send(tried?: string): Promise<Response>;
@@ -184,7 +191,14 @@ export function installPageBridge(bridge: PageBridge): void {
     const noteId = form.get('noteId');
     const intent = form.get('intent');
     if (intent !== 'note' || !noteId) {
-      return { isData, isSave: intent === 'capture', timeout: 0, signal, send };
+      return {
+        isData,
+        isSave: intent === 'capture',
+        isSignOut: intent === 'signout',
+        timeout: 0,
+        signal,
+        send,
+      };
     }
     const text = form.get('text') ?? '';
     const revision = Number(form.get('expectedRevision'));
@@ -320,6 +334,16 @@ export function installPageBridge(bridge: PageBridge): void {
   window.fetch = async function fetch(input, init) {
     const kind = await repeatable(input, init);
     if (!kind) return nativeFetch(input, init);
+    if (kind.isSignOut) {
+      const stay = await bridge.signOut().catch(() => undefined);
+      if (stay !== undefined) {
+        const headers = {
+          'content-type': 'text/x-script; charset=utf-8',
+          'x-remix-response': 'yes',
+        };
+        return new Response(stay, { status: 200, headers });
+      }
+    }
     const response = await answerFor(kind);
     if (kind.isNotePage) return keepOpen(response);
     // Any other success is a way to the sign-in page.

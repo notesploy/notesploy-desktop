@@ -73,8 +73,8 @@ export interface OpeningScreenDeps<V extends OpeningScreenView> {
   isDark(): boolean;
   /** The colour of the empty window around it. */
   backgroundColor(): string;
-  /** The size the user reads Notesploy at (1 is 100%). */
-  zoomFactor?(): number;
+  /** For what the shell's own pages have in common, such as the zoom. */
+  onCreated?(contents: V['webContents']): void;
 }
 
 export interface OpeningScreen {
@@ -126,10 +126,10 @@ export function createOpeningScreen<V extends OpeningScreenView>(
           devTools: false,
           // The page below gets the keys as soon as it is there.
           focusOnNavigation: false,
-          zoomFactor: deps.zoomFactor?.() ?? 1,
         },
       });
       view = created;
+      deps.onCreated?.(created.webContents);
       created.setBackgroundColor(deps.backgroundColor());
       place();
       window.contentView.addChildView(created);

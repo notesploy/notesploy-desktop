@@ -35,7 +35,7 @@ class FakeWindow extends EventEmitter {
   isDestroyed = () => this.destroyed;
 }
 
-function setup(zoomFactor?: () => number) {
+function setup(onCreated?: (contents: FakeView['webContents']) => void) {
   FakeView.made = [];
   const window = new FakeWindow();
   const screen = createOpeningScreen({
@@ -43,7 +43,7 @@ function setup(zoomFactor?: () => number) {
     WebContentsView: FakeView,
     isDark: () => true,
     backgroundColor: () => '#141019',
-    zoomFactor,
+    onCreated,
   });
   return { window, screen };
 }
@@ -93,7 +93,8 @@ describe('createOpeningScreen', () => {
   });
 
   it('has no rights and does not take the keys from the page', () => {
-    const { screen } = setup(() => 1.5);
+    const onCreated = vi.fn();
+    const { screen } = setup(onCreated);
     screen.show();
     expect(FakeView.made[0].options.webPreferences).toMatchObject({
       sandbox: true,
@@ -101,8 +102,10 @@ describe('createOpeningScreen', () => {
       nodeIntegration: false,
       javascript: false,
       focusOnNavigation: false,
-      zoomFactor: 1.5,
     });
+    // Before anything is loaded, so that the zoom is right from the start.
+    const [{ webContents }] = FakeView.made;
+    expect(onCreated).toHaveBeenCalledExactlyOnceWith(webContents);
   });
 
   it('goes away completely, and can come back after a crash', () => {

@@ -37,6 +37,7 @@ import {
   REFRESH_PAGE_CHANNEL,
   REVIEW_CHANGES_CHANNEL,
   SAVE_REFUSED_CHANNEL,
+  SIGN_OUT_CHANNEL,
   STORED_NOTE_CHANNEL,
   type SavedNote,
 } from './page-bridge';
@@ -111,6 +112,8 @@ contextBridge.executeInMainWorld({
         ipcRenderer.send(NOTE_SAVED_CHANNEL, saved),
       notify: (title: string, body: string, path?: string): void =>
         ipcRenderer.send(NOTIFICATION_CHANNEL, { title, body, path }),
+      signOut: (): Promise<string | undefined> =>
+        ipcRenderer.invoke(SIGN_OUT_CHANNEL),
     },
   ],
 });

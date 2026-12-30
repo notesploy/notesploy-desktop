@@ -32,6 +32,7 @@ import path from 'node:path';
 import started from 'electron-squirrel-startup';
 import { updateElectronApp, UpdateSourceType } from 'update-electron-app';
 import { inAppPath } from './app-links';
+import { createAttentionNotice } from './attention-notice';
 import { createBackgroundLifecycle, showWindow } from './background';
 import { attachDownloadHandler } from './downloads';
 import {
@@ -85,6 +86,7 @@ import { createOfflineDialogs } from './offline-dialogs';
 import { createOfflineMode, type OfflineStatus } from './offline/offline-mode';
 import { keepOpenNotes, parseOpenNotes } from './offline/open-notes';
 import { requestPage } from './offline/page-request';
+import { encodeActionData } from './offline/router-data';
 import {
   deleteSealedFolder,
   openSealedFolder,
@@ -103,6 +105,7 @@ import {
   REFRESH_PAGE_CHANNEL,
   REVIEW_CHANGES_CHANNEL,
   SAVE_REFUSED_CHANNEL,
+  SIGN_OUT_CHANNEL,
   STORED_NOTE_CHANNEL,
 } from './page-bridge';
 import {
@@ -125,6 +128,11 @@ import {
   READING_MIN_WIDTH,
 } from './reading-windows';
 import { createSafeQuit } from './safe-quit';
+import {
+  createReviewWindow,
+  REVIEW_MIN_SIZE,
+  reviewBounds,
+} from './review-window';
 import {
   guardFrameNavigation,
   isAllowedConsentRedirect,
@@ -437,6 +445,7 @@ function runDesktopApp() {
       pageTheme = theme;
       writeUserFile(THEME_FILE, theme);
       captureWindow.refreshTheme();
+      reviewWindow.refreshTheme();
     }
     const own = appWindowOf(event.sender);
     if (own) {
@@ -692,13 +701,22 @@ function runDesktopApp() {
           vault,
           onLockedKey: 'keep',
           onSetAside: (dir) =>
-            void dialog.showMessageBox({
-              type: 'warning',
-              title: 'Notesploy',
-              message: 'Some changes made offline can no longer be opened',
-              detail: `The protected storage of this computer was reset, and they were encrypted with it. The files are still in:\n${dir}\n\nIf the protected storage works again, quit Notesploy and rename that folder to “unsent-changes”.`,
-              noLink: true,
-            }),
+            void dialog
+              .showMessageBox({
+                type: 'warning',
+                title: 'Notesploy',
+                message:
+                  'Some changes you made offline can’t be opened any more',
+                detail:
+                  'This computer’s key store was reset, and it held the key to them. Notesploy kept the files in case the key comes back.',
+                buttons: ['OK', 'Show folder'],
+                defaultId: 0,
+                cancelId: 0,
+                noLink: true,
+              })
+              .then(({ response }) =>
+                response === 1 ? shell.openPath(dir) : undefined,
+              ),
         }),
       hash: hashText,
       isNetworkUp: () => net.isOnline(),
@@ -740,6 +758,8 @@ function runDesktopApp() {
       onSignedOut: () => {
         lastPage.clear();
         closeReadingWindows();
+        // Its texts belong to the account that is gone.
+        reviewWindow.signedOut(mode.status().signInToSend === undefined);
       },
       onSignedIn: () => captureWindow.signedIn(),
       log: (message) => {
@@ -768,7 +788,11 @@ function runDesktopApp() {
           : dialog.showMessageBox(options));
         return response;
       },
-      copyText: (text) => void clipboard.writeText(text),
+      showDeck: (deck) => reviewWindow.open(deck),
+      copyText: (text) => clipboard.writeText(text),
+      isFocused: () => focusedAppWindow() !== undefined,
+      notify: (title, body) =>
+        showNotification(title, body, () => openMainWindow()),
       now: () => Date.now(),
     });
     return mode;
@@ -779,6 +803,56 @@ function runDesktopApp() {
     if (keep) fs.rmSync(userDataFile(NO_OFFLINE_COPY_FILE), { force: true });
     else writeUserFile(NO_OFFLINE_COPY_FILE, '');
   }
+
+  // Changes that need a decision have a window of their own (see review-window.ts). It is there
+  // without the main window too, for example when a notification has been clicked.
+  const reviewWindow = createReviewWindow<BrowserWindow>({
+    createWindow: () => {
+      const main =
+        mainWindowRef && !mainWindowRef.isDestroyed()
+          ? mainWindowRef
+          : undefined;
+      const display = main
+        ? screen.getDisplayMatching(main.getBounds())
+        : screen.getPrimaryDisplay();
+      const window = new BrowserWindow({
+        ...reviewBounds(display.workArea),
+        ...REVIEW_MIN_SIZE,
+        ...windowChrome(),
+        webPreferences: {
+          ...securePreferences(),
+          preload: path.join(__dirname, 'review-preload.cjs'),
+          spellcheck: false,
+        },
+      });
+      if (!isMac) window.setMenuBarVisibility(false);
+      followZoom(window.webContents);
+      // The page's title is the question. The window is named after all of them.
+      window.on('page-title-updated', (event) => event.preventDefault());
+      return window;
+    },
+    show: showWindow,
+    paint: (window) => {
+      window.setBackgroundColor(PAGE_COLORS[isDark() ? 'dark' : 'light']);
+      if (!isMac) window.setTitleBarOverlay(overlayFor(isDark()));
+    },
+    ipcMain,
+    copyText: (text) => clipboard.writeText(text),
+    isDark,
+    now: () => Date.now(),
+  });
+
+  const attentionNotice = createAttentionNotice({
+    attention: () => offline?.attention() ?? [],
+    isFocused: () =>
+      focusedAppWindow() !== undefined || reviewWindow.isFocused(),
+    notify: (title, body) =>
+      showNotification(title, body, () => {
+        openMainWindow();
+        void dialogs?.review();
+      }),
+    now: () => Date.now(),
+  });
 
   // The main window's page, when it is one of Notesploy's own.
   function appPage(): WebContents | undefined {
@@ -838,6 +912,8 @@ function runDesktopApp() {
     }
     settings.changed();
     captureWindow.refreshConnection();
+    reviewWindow.refresh();
+    attentionNotice.changed();
   }
 
   // The page could not reach Notesploy. Answers true when the same request now stays on this computer.
@@ -884,6 +960,13 @@ function runDesktopApp() {
   });
   ipcMain.on(REVIEW_CHANGES_CHANNEL, (event) => {
     if (isFromApp(event)) void dialogs?.review();
+  });
+  ipcMain.handle(SIGN_OUT_CHANNEL, async (event) => {
+    if (!isFromApp(event) || !dialogs) return undefined;
+    // Staying looks to the web app like a form that has been dealt with.
+    return (await dialogs.maySignOut())
+      ? undefined
+      : encodeActionData({ ok: true });
   });
   ipcMain.on(NOTIFICATION_CHANNEL, (event, value: unknown) => {
     const request = isFromApp(event) ? parseNotification(value) : undefined;
@@ -1011,7 +1094,8 @@ function runDesktopApp() {
       WebContentsView,
       isDark,
       backgroundColor: () => PAGE_COLORS[isDark() ? 'dark' : 'light'],
-      zoomFactor: zoom.factor,
+      onCreated: (contents) =>
+        contents.on('did-navigate', () => zoom.pageShown(contents)),
     });
   }
 
@@ -1653,9 +1737,11 @@ function runDesktopApp() {
     platform: process.platform,
     ipcMain,
     createWindow: () => {
+      const scale = Math.min(zoom.factor(), 2);
       const window = new BrowserWindow({
         title: 'Quick capture shortcut',
-        ...SHORTCUT_WINDOW_SIZE,
+        width: Math.round(SHORTCUT_WINDOW_SIZE.width * scale),
+        height: Math.round(SHORTCUT_WINDOW_SIZE.height * scale),
         useContentSize: true,
         resizable: false,
         minimizable: false,
@@ -1670,6 +1756,9 @@ function runDesktopApp() {
       // Alt would open the menu bar instead of being recorded.
       if (!isMac) window.removeMenu();
       window.on('page-title-updated', (event) => event.preventDefault());
+      window.webContents.on('did-navigate', () =>
+        zoom.pageShown(window.webContents),
+      );
       showWhenReady(window);
       return window;
     },

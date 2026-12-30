@@ -47,10 +47,29 @@ describe('pillFor', () => {
     const next = (nextTryAt?: number) =>
       pill({ offline: true, networkUp: true, nextTryAt })?.title;
     expect(next(NOW + 40_000)).toBe(
-      'Next try in 40 seconds. Show offline copy',
+      'Next try in 40 seconds. Click for details.',
     );
-    expect(next(NOW)).toBe('Trying now… Show offline copy');
-    expect(next()).toBe('Trying now… Show offline copy');
+    expect(next(NOW)).toBe('Trying now… Click for details.');
+    expect(next()).toBe('Trying now… Click for details.');
+  });
+
+  it('says that a decision has to wait for the connection', () => {
+    const held = (networkUp: boolean, attention: number) =>
+      pill({ offline: true, networkUp, waiting: 2, attention });
+    expect(held(false, 1)).toMatchObject({
+      state: 'offline',
+      text: 'You’re offline · 1 change needs your attention',
+      short: 'Offline · 1 to review',
+    });
+    expect(held(true, 2)?.text).toBe(
+      'Can’t reach Notesploy · 2 changes need your attention',
+    );
+  });
+
+  it('asks for a sign-in when changes wait for one', () => {
+    const waitingFor = (signInToSend: number) => pill({ signInToSend })?.text;
+    expect(waitingFor(3)).toBe('3 changes are waiting. Sign in to send them.');
+    expect(waitingFor(1)).toBe('1 change is waiting. Sign in to send it.');
   });
 
   it('puts a decision before what sends itself', () => {
@@ -71,7 +90,7 @@ describe('pillFor', () => {
       state: 'paused',
       text: '1 change not sent yet',
       short: '1 not sent yet',
-      title: 'Next try in 5 minutes. Show offline copy',
+      title: 'Next try in 5 minutes. Click for details.',
     });
     expect(pill({ waiting: 1, nextTryAt: NOW - 1 })?.state).toBe('sending');
   });
