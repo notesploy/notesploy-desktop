@@ -1,6 +1,7 @@
 export const MIN_WIDTH = 900;
 export const MIN_HEIGHT = 600;
-const TITLE_STRIP_HEIGHT = 40;
+// Windows counts an invisible border around a window that is placed at an edge.
+const INVISIBLE_BORDER = 8;
 const DEFAULT_DEBOUNCE_MS = 500;
 
 export interface Rect {
@@ -32,6 +33,8 @@ export interface LoadWindowStateOptions {
   /** Reads the saved JSON text. Throws when the file is missing. */
   readFile: () => string;
   displays: readonly DisplayLike[];
+  /** Where a window goes that no display shows any more. Defaults to the first one. */
+  primary?: DisplayLike;
   defaults?: WindowState;
 }
 
@@ -111,41 +114,61 @@ function overlapArea(a: Rect, b: Rect): number {
   return width > 0 && height > 0 ? width * height : 0;
 }
 
-/**
- * True when at least half of the window, or at least half of its top
- * title strip (so it can still be grabbed), lies inside the work areas.
- */
-export function isOnScreen(
+/** True when the connected displays together show the whole window, on one of them or across two. */
+function isFullyVisible(rect: Rect, displays: readonly DisplayLike[]): boolean {
+  const inner: Rect = {
+    x: rect.x + INVISIBLE_BORDER,
+    y: rect.y,
+    width: rect.width - 2 * INVISIBLE_BORDER,
+    height: rect.height - INVISIBLE_BORDER,
+  };
+  const visible = displays.reduce(
+    (sum, { workArea }) => sum + overlapArea(inner, workArea),
+    0,
+  );
+  return visible >= inner.width * inner.height;
+}
+
+/** The display that shows most of the window, or undefined when none shows any of it. */
+function displayUnder(
   rect: Rect,
   displays: readonly DisplayLike[],
-): boolean {
-  const strip: Rect = {
-    x: rect.x,
-    y: rect.y,
-    width: rect.width,
-    height: Math.min(TITLE_STRIP_HEIGHT, rect.height),
+): DisplayLike | undefined {
+  let best: DisplayLike | undefined;
+  let bestArea = 0;
+  for (const display of displays) {
+    const area = overlapArea(rect, display.workArea);
+    if (area <= bestArea) continue;
+    best = display;
+    bestArea = area;
+  }
+  return best;
+}
+
+const between = (value: number, low: number, high: number) =>
+  Math.max(low, Math.min(high, value));
+
+/** The state with a size that fits the display. The position is the caller's. */
+function fitSize(state: WindowState, display?: DisplayLike): WindowState {
+  if (!display) return state;
+  const { width, height } = display.workArea;
+  return {
+    ...state,
+    width: Math.min(state.width, width),
+    height: Math.min(state.height, height),
   };
-  const windowVisible = displays.reduce(
-    (sum, { workArea }) => sum + overlapArea(rect, workArea),
-    0,
-  );
-  const stripVisible = displays.reduce(
-    (sum, { workArea }) => sum + overlapArea(strip, workArea),
-    0,
-  );
-  return (
-    windowVisible >= rect.width * rect.height * 0.5 ||
-    stripVisible >= strip.width * strip.height * 0.5
-  );
 }
 
 /**
  * Reads the saved state. Missing or corrupt files give the defaults.
- * Position is dropped (so Electron centers the window) when it is off screen.
+ * The window always opens where all of it can be seen: the caption buttons are at its right edge,
+ * and without them it can be neither moved nor closed. A position on a display that is gone is
+ * dropped, so Electron centers the window.
  */
 export function loadWindowState({
   readFile,
   displays,
+  primary = displays[0],
   defaults = DEFAULT_WINDOW_STATE,
 }: LoadWindowStateOptions): WindowState {
   let saved: WindowState | null;
@@ -154,14 +177,16 @@ export function loadWindowState({
   } catch {
     saved = null;
   }
-  if (!saved) return { ...defaults };
+  if (!saved) return fitSize({ ...defaults }, primary);
 
   const state: WindowState = {
     width: Math.max(MIN_WIDTH, saved.width),
     height: Math.max(MIN_HEIGHT, saved.height),
     isMaximized: saved.isMaximized,
   };
-  if (saved.x === undefined || saved.y === undefined) return state;
+  if (saved.x === undefined || saved.y === undefined) {
+    return fitSize(state, primary);
+  }
 
   const rect: Rect = {
     x: saved.x,
@@ -169,11 +194,33 @@ export function loadWindowState({
     width: state.width,
     height: state.height,
   };
-  if (isOnScreen(rect, displays)) {
-    state.x = saved.x;
-    state.y = saved.y;
-  }
-  return state;
+  if (isFullyVisible(rect, displays)) return { ...state, x: rect.x, y: rect.y };
+  const display = displayUnder(rect, displays);
+  if (!display) return fitSize(state, primary);
+  const fitted = fitSize(state, display);
+  const { workArea } = display;
+  fitted.x = between(
+    rect.x,
+    workArea.x,
+    workArea.x + workArea.width - fitted.width,
+  );
+  fitted.y = between(
+    rect.y,
+    workArea.y,
+    workArea.y + workArea.height - fitted.height,
+  );
+  return fitted;
+}
+
+/** The smallest size, which is smaller than usual on a screen that has no room for it. */
+export function minimumSize(state: WindowState): {
+  minWidth: number;
+  minHeight: number;
+} {
+  return {
+    minWidth: Math.min(MIN_WIDTH, state.width),
+    minHeight: Math.min(MIN_HEIGHT, state.height),
+  };
 }
 
 /** Options for `new BrowserWindow(...)`, without position when unset. */

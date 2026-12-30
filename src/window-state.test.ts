@@ -3,6 +3,7 @@ import {
   applyMaximized,
   createWindowStateKeeper,
   loadWindowState,
+  minimumSize,
   windowBoundsOptions,
   type DisplayLike,
   type WindowEvent,
@@ -157,46 +158,103 @@ describe('loadWindowState', () => {
     ).toEqual({ width: 1200, height: 800, isMaximized: false });
   });
 
-  it('keeps x and y when at least half the window is on screen', () => {
-    // 600 of 1000 px visible: 60 percent.
+  it('moves a window that is partly off screen back inside', () => {
+    const size = { width: 1000, height: 700, isMaximized: false };
+    expect(load(saved({ x: -400, y: 100, ...size }))).toEqual({
+      x: 0,
+      y: 100,
+      ...size,
+    });
+    // Only the top strip can be seen.
+    expect(load(saved({ x: 100, y: 1020, ...size }))).toEqual({
+      x: 100,
+      y: 340,
+      ...size,
+    });
+  });
+
+  it('brings the caption buttons back after the large monitor is gone', () => {
+    const laptop: DisplayLike[] = [
+      { workArea: { x: 0, y: 0, width: 1536, height: 816 } },
+    ];
     expect(
       load(
         saved({
-          x: -400,
-          y: 100,
-          width: 1000,
-          height: 700,
+          x: 300,
+          y: 40,
+          width: 1900,
+          height: 1200,
           isMaximized: false,
         }),
+        laptop,
+      ),
+    ).toEqual({ x: 0, y: 0, width: 1536, height: 816, isMaximized: false });
+  });
+
+  it('uses the display that shows most of the window', () => {
+    const two: DisplayLike[] = [
+      { workArea: { x: 0, y: 0, width: 1536, height: 816 } },
+      { workArea: { x: 1536, y: 0, width: 1920, height: 1040 } },
+    ];
+    expect(
+      load(
+        saved({
+          x: 1400,
+          y: 300,
+          width: 1200,
+          height: 900,
+          isMaximized: false,
+        }),
+        two,
       ),
     ).toEqual({
-      x: -400,
-      y: 100,
-      width: 1000,
-      height: 700,
+      x: 1536,
+      y: 140,
+      width: 1200,
+      height: 900,
       isMaximized: false,
     });
   });
 
-  it('keeps x and y when only the top title strip is on screen', () => {
-    // Window starts 20 px above the bottom edge: the strip is visible, the body is not.
-    expect(
-      load(
-        saved({
-          x: 100,
-          y: 1020,
-          width: 1000,
-          height: 700,
-          isMaximized: false,
-        }),
-      ),
-    ).toEqual({
-      x: 100,
-      y: 1020,
-      width: 1000,
-      height: 700,
+  it('leaves a window alone that lies across two displays', () => {
+    const two: DisplayLike[] = [
+      { workArea: { x: 0, y: 0, width: 1920, height: 1040 } },
+      { workArea: { x: 1920, y: 0, width: 1920, height: 1040 } },
+    ];
+    const state = {
+      x: 1500,
+      y: 100,
+      width: 1200,
+      height: 800,
       isMaximized: false,
-    });
+    };
+    expect(load(saved(state), two)).toEqual(state);
+  });
+
+  it('allows for the invisible border of a window placed at the edge', () => {
+    const state = {
+      x: -7,
+      y: 0,
+      width: 974,
+      height: 1047,
+      isMaximized: false,
+    };
+    expect(load(saved(state))).toEqual(state);
+  });
+
+  it('fits the size to the primary display when the position is unknown', () => {
+    const displays: DisplayLike[] = [
+      { workArea: { x: 1366, y: 0, width: 3840, height: 2100 } },
+      { workArea: { x: 0, y: 0, width: 1366, height: 728 } },
+    ];
+    const fit = (readFile: () => string) =>
+      loadWindowState({ readFile, displays, primary: displays[1] });
+    const size = { width: 2000, height: 1500, isMaximized: false };
+    const expected = { width: 1366, height: 728, isMaximized: false };
+    expect(fit(saved(size))).toEqual(expected);
+    expect(fit(saved({ x: -9000, y: 0, ...size }))).toEqual(expected);
+    // Nothing is stored yet.
+    expect(fit(() => 'nothing')).toEqual({ ...expected, width: 1280 });
   });
 
   it('clamps width and height to the minimum size', () => {
@@ -213,6 +271,15 @@ describe('loadWindowState', () => {
         saved({ x: 9000, y: 100, width: 300, height: 200, isMaximized: false }),
       ),
     ).toEqual({ width: 900, height: 600, isMaximized: false });
+  });
+});
+
+describe('minimumSize', () => {
+  it('is smaller on a screen that has no room for the usual one', () => {
+    const minimum = (width: number, height: number) =>
+      minimumSize({ width, height, isMaximized: false });
+    expect(minimum(1280, 800)).toEqual({ minWidth: 900, minHeight: 600 });
+    expect(minimum(780, 560)).toEqual({ minWidth: 780, minHeight: 560 });
   });
 });
 
@@ -380,13 +447,13 @@ describe('createWindowStateKeeper', () => {
       writeFile: (contents) => (stored = contents),
       ...timers,
     });
-    const win = fakeWindow({ x: 300, y: 200, width: 1300, height: 850 });
+    const win = fakeWindow({ x: 300, y: 150, width: 1300, height: 850 });
     keeper.track(win);
     win.emit('close');
 
     expect(load(() => stored)).toEqual({
       x: 300,
-      y: 200,
+      y: 150,
       width: 1300,
       height: 850,
       isMaximized: false,
