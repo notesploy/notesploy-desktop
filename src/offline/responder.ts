@@ -73,7 +73,7 @@ export const OFFLINE_MESSAGE =
 export const EDIT_KEPT_MESSAGE =
   'You’re offline. Your change is kept on this computer and will be sent when you’re back online.';
 export const CAPTURE_KEPT_MESSAGE =
-  'You’re offline. This is kept on this computer and will be saved when you’re back online. You can close this.';
+  'Saved on this computer. It goes to your Library when you’re back online. You can close this.';
 /** The same, when the computer has a network and only Notesploy does not answer. */
 const WHILE_UNREACHABLE: Record<string, string> = {
   [OFFLINE_MESSAGE]:
@@ -81,7 +81,7 @@ const WHILE_UNREACHABLE: Record<string, string> = {
   [EDIT_KEPT_MESSAGE]:
     'Can’t reach Notesploy right now. Your change is kept on this computer and will be sent when Notesploy answers again.',
   [CAPTURE_KEPT_MESSAGE]:
-    'Can’t reach Notesploy right now. This is kept on this computer and will be saved when Notesploy answers again. You can close this.',
+    'Saved on this computer. It goes to your Library when Notesploy can be reached. You can close this.',
 };
 /** Words for one of the messages above that do not blame the user's network without a reason. */
 export const messageFor = (message: string, networkUp?: boolean): string =>
@@ -482,7 +482,11 @@ export function createResponder(deps: ResponderDeps) {
     } catch {
       return failedForm(OFFLINE_MESSAGE);
     }
+    // `kept` tells the page that this is good news. Older versions show `error`, and with a
+    // success they would go to a note that is not there.
     return failedForm(CAPTURE_KEPT_MESSAGE, {
+      kept: true,
+      message: CAPTURE_KEPT_MESSAGE,
       sourceUrl: sourceUrl ?? '',
       captureKey: id,
     });

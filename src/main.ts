@@ -53,17 +53,14 @@ import {
   START_BROWSER_SIGN_IN_CHANNEL,
 } from './browser-sign-in-ipc';
 import { createBrowserSignIn, SESSION_COOKIE_NAME } from './browser-sign-in';
+import { CAPTURE_MIN } from './capture-bounds';
+import { readClipboard } from './capture-clipboard';
 import {
   CAPTURE_CHANNEL,
-  CAPTURE_NOTICE_CHANNEL,
+  CAPTURE_FINISH_CHANNEL,
   CAPTURE_TYPED_CHANNEL,
-  captureContent,
-  capturePageUrl,
-  clipboardContent,
-  EARLIER_TEXT_NOTICE,
-  parseCapture,
-  type CaptureReply,
 } from './capture-page';
+import { createCaptureWindow } from './capture-window';
 import { fetchPublicSource, SOURCE_USER_AGENT } from './fetch-source';
 import { createFetchSourceHandler } from './fetch-source-ipc';
 import { createFindBar, type FindBar } from './find-bar';
@@ -118,7 +115,7 @@ import {
   runInPage,
   saveInPage,
 } from './page-scripts';
-import { buildQuickCaptureUrl, SHARE_PATH } from './quick-capture';
+import { SHARE_PATH, sharedText } from './quick-capture';
 import {
   createRefreshOthers,
   isSamePage,
@@ -169,6 +166,7 @@ import {
   loadWindowState,
   minimumSize,
   windowBoundsOptions,
+  type Rect,
 } from './window-state';
 import { createZoom, parseZoomStep, ZOOM_CHANNEL, type ZoomStep } from './zoom';
 
@@ -179,6 +177,7 @@ const THEME_FILE = 'theme';
 const ZOOM_FILE = 'zoom';
 const NO_OFFLINE_COPY_FILE = 'no-offline-copy';
 const SHORTCUT_FILE = 'quick-capture-shortcut';
+const CAPTURE_SIZE_FILE = 'quick-capture-size';
 // The keys the user has been told about, because another app has them.
 const SHORTCUT_TAKEN_FILE = 'shortcut-taken';
 const ANNOUNCED_VERSION_FILE = 'announced-version';
@@ -437,6 +436,7 @@ function runDesktopApp() {
     if (theme !== pageTheme) {
       pageTheme = theme;
       writeUserFile(THEME_FILE, theme);
+      captureWindow.refreshTheme();
     }
     const own = appWindowOf(event.sender);
     if (own) {
@@ -494,8 +494,16 @@ function runDesktopApp() {
       await session.defaultSession.cookies.flushStore();
     },
     loadApp: (url) => {
+      const isRetry = new URL(url).pathname === '/login';
+      if (isRetry && captureWindow.retryBrowserSignIn(url)) return;
       signInRetry.remember(url);
-      loadInApp(url);
+      const goesOnInCapture = !isRetry && captureWindow.browserSignedIn();
+      if (goesOnInCapture && mainWindowRef?.isDestroyed() === false) {
+        // Behind the quick capture window, not in front of it.
+        mainLoad?.(url);
+      } else {
+        loadInApp(url);
+      }
     },
     onAccepted: () => {
       // Quick capture can show the sign-in page, too.
@@ -515,9 +523,10 @@ function runDesktopApp() {
     start: (provider) => browserSignIn.start(provider),
     cancel: () => browserSignIn.cancel(),
   });
-  ipcMain.handle(START_BROWSER_SIGN_IN_CHANNEL, (event, provider) =>
-    browserSignInIpc.start(event, provider),
-  );
+  ipcMain.handle(START_BROWSER_SIGN_IN_CHANNEL, (event, provider) => {
+    if (isFromApp(event)) captureWindow.browserSignInStarted(event.sender);
+    return browserSignInIpc.start(event, provider);
+  });
   ipcMain.on(CANCEL_BROWSER_SIGN_IN_CHANNEL, (event) =>
     browserSignInIpc.cancel(event),
   );
@@ -543,7 +552,7 @@ function runDesktopApp() {
   const guards = new Map<BrowserWindow, UnsavedGuard>();
   // However the app quits, its pages save first (safe-quit.ts).
   const safeQuit = createSafeQuit({
-    guards: () => [...guards.values()],
+    guards: () => [...guards.values(), ...captureWindow.quitGuards()],
     hasWindows: () => BrowserWindow.getAllWindows().length > 0,
     quit: () => app.quit(),
     closeWindows: () => {
@@ -698,9 +707,8 @@ function runDesktopApp() {
         appWindows.some(
           ({ window }) => window.isVisible() && !window.isMinimized(),
         ),
-      refreshPages: async () => {
-        await Promise.all(appPages().map(refreshPage));
-      },
+      refreshPages: (after) =>
+        refreshAppPages({ keepsLists: after === 'capture' }),
       // The offline page has a timer of its own, but there is no need to wait for it.
       onReachable: () => {
         for (const own of appWindows) own.connectionBack();
@@ -733,6 +741,7 @@ function runDesktopApp() {
         lastPage.clear();
         closeReadingWindows();
       },
+      onSignedIn: () => captureWindow.signedIn(),
       log: (message) => {
         if (!app.isPackaged) console.info(message);
       },
@@ -797,8 +806,16 @@ function runDesktopApp() {
     return URL.parse(contents?.getURL() ?? '')?.pathname === '/login';
   }
 
-  async function refreshPage(contents: WebContents): Promise<void> {
-    await runInPage(contents.mainFrame, refreshScript());
+  async function refreshPage(
+    contents: WebContents,
+    script = refreshScript(),
+  ): Promise<void> {
+    await runInPage(contents.mainFrame, script);
+  }
+
+  async function refreshAppPages(how: { keepsLists: boolean }): Promise<void> {
+    const script = refreshScript(how);
+    await Promise.all(appPages().map((page) => refreshPage(page, script)));
   }
 
   // Two windows can show the same note or list.
@@ -820,6 +837,7 @@ function runDesktopApp() {
       contents.send(OFFLINE_STATUS_CHANNEL, status);
     }
     settings.changed();
+    captureWindow.refreshConnection();
   }
 
   // The page could not reach Notesploy. Answers true when the same request now stays on this computer.
@@ -877,38 +895,15 @@ function runDesktopApp() {
       else openMainWindow();
     });
   });
-  // Only from the form this process itself put into the quick capture window.
-  function isFromCaptureForm(event: {
-    sender: WebContents;
-    senderFrame: { url: string } | null;
-  }): boolean {
-    return (
-      captureForm !== undefined &&
-      event.sender === captureState?.window.webContents &&
-      event.senderFrame?.url === captureForm
-    );
-  }
-  ipcMain.on(CAPTURE_TYPED_CHANNEL, (event, hasOwnText: unknown) => {
-    if (isFromCaptureForm(event)) captureTyped = hasOwnText === true;
-  });
-  ipcMain.handle(
-    CAPTURE_CHANNEL,
-    async (event, value: unknown): Promise<CaptureReply> => {
-      const failed = {
-        ok: false,
-        message: 'This could not be kept. Your text is still here.',
-      } as const;
-      if (!offline || !isFromCaptureForm(event)) return failed;
-      const check = parseCapture(value);
-      if (!check.ok) return check;
-      try {
-        await offline.capture(check.capture);
-        loginItemOffer.captured();
-        return { ok: true };
-      } catch {
-        return failed;
-      }
-    },
+  // The quick capture form. capture-window.ts checks that each message comes from it.
+  ipcMain.on(CAPTURE_TYPED_CHANNEL, (event, hasOwnText: unknown) =>
+    captureWindow.typed(event, hasOwnText),
+  );
+  ipcMain.on(CAPTURE_FINISH_CHANNEL, (event, action: unknown) =>
+    captureWindow.finish(event, action),
+  );
+  ipcMain.handle(CAPTURE_CHANNEL, (event, value: unknown) =>
+    captureWindow.save(event, value),
   );
 
   // Active notifications are held so they are not garbage collected before a click. An entry is
@@ -1464,89 +1459,107 @@ function runDesktopApp() {
     if (current === '' || current.startsWith('data:')) mainLoad?.(target);
   }
 
+  // The free part of the screen the user is looking at. Wayland does not tell where the pointer is.
+  function activeWorkArea(): Rect {
+    const knowsPointer = isMac || !process.env.WAYLAND_DISPLAY;
+    if (knowsPointer) {
+      return screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
+        .workArea;
+    }
+    return mainWindowRef && !mainWindowRef.isDestroyed()
+      ? screen.getDisplayMatching(mainWindowRef.getBounds()).workArea
+      : screen.getPrimaryDisplay().workArea;
+  }
+
   // Quick capture opens in its own small window, so the page the user is on keeps its unsaved text.
-  let captureState:
-    | { window: BrowserWindow; load(url: string): void }
-    | undefined;
-
-  // The last capture page loaded. The offline page's Try again returns to it, so the capture survives.
-  let captureUrl = appUrl.href;
-  // The clipboard it was made from, if it was.
-  let captureText: string | undefined;
-  // The address of the shell's own capture form, while the window shows it (see capture-page.ts).
-  let captureForm: string | undefined;
-  // The form holds text that exists nowhere else.
-  let captureTyped = false;
-
-  // The form is used instead of the share page while Notesploy cannot be reached.
-  function captureFormUrl(): string | undefined {
-    if (!offline?.canCapture()) return undefined;
-    const content =
-      captureText === undefined
-        ? captureContent(captureUrl)
-        : clipboardContent(captureText);
-    captureForm = capturePageUrl(content, isDark(), net.isOnline());
-    captureTyped = false;
-    return captureForm;
-  }
-
-  function openQuickCaptureWindow(url: string, text?: string): void {
-    const open = captureState?.window;
-    if (
-      captureForm !== undefined &&
-      captureTyped &&
-      open?.isDestroyed() === false
-    ) {
-      showWindow(open);
-      open.webContents.send(CAPTURE_NOTICE_CHANNEL, EARLIER_TEXT_NOTICE);
-      return;
-    }
-    captureUrl = url;
-    captureText = text;
-    captureForm = undefined;
-    captureTyped = false;
-    const target = (offline?.status().offline && captureFormUrl()) || url;
-    if (captureState && !captureState.window.isDestroyed()) {
-      showWindow(captureState.window);
-      captureState.load(target);
-      return;
-    }
-    const captureWindow = new BrowserWindow({
-      title: 'Notesploy',
-      width: 560,
-      height: 720,
-      minWidth: 420,
-      minHeight: 480,
-      ...windowChrome(),
-    });
-    if (!isMac) captureWindow.setMenuBarVisibility(false);
-    captureWindow.on('page-title-updated', (event) => event.preventDefault());
-    showWhenReady(captureWindow);
-    const recovery = attachLoadRecovery(captureWindow.webContents, {
-      appUrl: appUrl.href,
-      retryUrl: () => captureUrl,
-      canRecover: () => offline?.canCapture() ?? false,
-      recover: () => {
-        offline?.connectionLost();
-        return captureFormUrl();
-      },
-      isWebApp: () =>
-        runInPage(captureWindow.webContents.mainFrame, IS_WEB_APP),
-      isNetworkUp: () => net.isOnline(),
-      reach: async () => offline?.reach() ?? 'yes',
-      opening: openingScreenFor(captureWindow),
-      isDark,
-      now: () => Date.now(),
-      setTimeout: (callback, ms) => setTimeout(callback, ms),
-    });
-    captureWindow.on('closed', () => {
-      if (captureState?.window === captureWindow) captureState = undefined;
-    });
-    askBeforeLeaving(captureWindow, recovery);
-    followZoom(captureWindow.webContents);
-    captureState = { window: captureWindow, load: recovery.load };
-    recovery.load(target);
-  }
+  const captureWindow = createCaptureWindow<BrowserWindow>({
+    appOrigin: appUrl.origin,
+    isMac,
+    readClipboard: () => readClipboard(clipboard),
+    canCapture: () => offline?.canCapture() ?? false,
+    access: async () => (await offline?.captureAccess()) ?? 'page',
+    capture: async (input, isOpen) => {
+      if (!offline) throw new Error('Nothing can be stored yet.');
+      return offline.capture(input, isOpen);
+    },
+    connection: () => {
+      if (!offline?.status().offline) return 'online';
+      return net.isOnline() ? 'unreachable' : 'offline';
+    },
+    createWindow(bounds, loading) {
+      const window = new BrowserWindow({
+        title: 'Quick capture',
+        ...bounds,
+        minWidth: CAPTURE_MIN.width,
+        minHeight: CAPTURE_MIN.height,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        ...windowChrome(),
+        // A panel takes the keys without bringing the rest of Notesploy forward, so the app the
+        // user was in has them again when it closes.
+        ...(isMac ? { type: 'panel' } : {}),
+      });
+      if (!isMac) window.setMenuBarVisibility(false);
+      window.on('page-title-updated', (event) => event.preventDefault());
+      const contents = window.webContents;
+      followZoom(contents);
+      const recovery = attachLoadRecovery(contents, {
+        appUrl: appUrl.href,
+        retryUrl: loading.retryUrl,
+        canRecover: () => offline?.canCapture() ?? false,
+        recover: () => {
+          offline?.connectionLost();
+          return loading.recover();
+        },
+        isWebApp: () => runInPage(contents.mainFrame, IS_WEB_APP),
+        isNetworkUp: () => net.isOnline(),
+        reach: async () => offline?.reach() ?? 'yes',
+        opening: openingScreenFor(window),
+        isDark,
+        now: () => Date.now(),
+        setTimeout: (callback, ms) => setTimeout(callback, ms),
+      });
+      return { window, load: recovery.load };
+    },
+    showWhenReady,
+    workArea: activeWorkArea,
+    zoom: zoom.factor,
+    readSize: () => readUserFile(CAPTURE_SIZE_FILE),
+    writeSize: (size) => writeUserFile(CAPTURE_SIZE_FILE, size),
+    isDark,
+    paint: (window) => {
+      window.setBackgroundColor(PAGE_COLORS[isDark() ? 'dark' : 'light']);
+      if (!isMac) window.setTitleBarOverlay(overlayFor(isDark()));
+    },
+    confirmClose: async (window) => {
+      const { response } = await dialog.showMessageBox(window, {
+        type: 'none',
+        title: 'Quick capture',
+        message: 'Close without saving?',
+        detail: 'What you wrote here will be lost.',
+        buttons: ['Keep writing', 'Close'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      });
+      return response === 1;
+    },
+    isQuitting: () => lifecycle.isQuitting(),
+    cancelQuit: () => safeQuit.stay(),
+    quit: () => app.quit(),
+    openNote: (notePath) => openInApp(new URL(notePath, appUrl.origin).href),
+    savedByPage: (notePath) => {
+      showNotification('Saved to Notesploy', 'Click to open it.', () =>
+        openInApp(new URL(notePath, appUrl.origin).href),
+      );
+      void refreshAppPages({ keepsLists: true });
+    },
+    refreshMainWindow: leaveSignInPages,
+    notify: showNotification,
+    onCaptureSaved: () => loginItemOffer.captured(),
+    log: (message) => console.error(message),
+  });
 
   function openDeepLink(link: DeepLink | null): void {
     if (!link) return;
@@ -1557,25 +1570,17 @@ function runDesktopApp() {
     }
     if (link.type === 'auth') {
       void browserSignIn.handleAuthCode(link.code);
-      openMainWindow();
+      // Back to the window it was started from.
+      if (!captureWindow.showBrowserSignIn()) openMainWindow();
       return;
     }
-    const target = new URL(link.path, appUrl.origin).href;
-    if (isShareLink(link)) openQuickCaptureWindow(target);
-    else openInApp(target);
+    if (isShareLink(link)) void captureWindow.startWith(sharedText(link.path));
+    else openInApp(new URL(link.path, appUrl.origin).href);
   }
 
-  // Global shortcut, tray and File menu: open the share page with whatever link or text is on the
-  // clipboard, in a separate quick capture window. The clipboard read is asynchronous in Electron 45.
+  // Global shortcut, tray and File menu: the quick capture form with what is on the clipboard.
   function quickCapture(): void {
-    void clipboard
-      .readText()
-      .then((text) =>
-        openQuickCaptureWindow(buildQuickCaptureUrl(appUrl.origin, text), text),
-      )
-      .catch((error: Error) => {
-        console.error('Could not read the clipboard:', error.message);
-      });
+    void captureWindow.start();
   }
 
   // Held at this level so the tray icon is not garbage collected while the app runs.

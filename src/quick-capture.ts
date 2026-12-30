@@ -1,22 +1,24 @@
-// Electron-free quick capture: builds the web app's /share URL from the clipboard and
-// registers the global shortcut. Share limits mirror app/features/sharing/share-input.ts, and
-// are tighter where the query string needs it.
+// Electron-free quick capture: the global shortcut, and the address of the web app's /share page,
+// which is only used when the shell's own form cannot be (see capture-window.ts). Share limits
+// mirror app/features/sharing/share-input.ts, and are tighter where the query string needs it.
 
 // Shift is part of the chord: Ctrl+Alt+N is AltGr+N on some Windows layouts and types a character.
 export const QUICK_CAPTURE_ACCELERATOR = 'CommandOrControl+Alt+Shift+N';
 export const SHARE_PATH = '/share';
 // Raw length of a link, before encoding.
 export const SHARE_URL_LIMIT = 2048;
-// Longest encoded value (a link or text) sent in the query. With '?url=' or '?text=' in front, the
-// whole query stays under about 6000 characters, which proxies and servers accept.
+// Longest encoded link sent in the query, so that proxies and servers accept the address.
 export const SHARE_VALUE_LIMIT = 5900;
 
 // Whitespace and control characters mean the text is not a single link.
 // oxlint-disable-next-line no-control-regex -- control characters are the point of this check
 const NOT_A_SINGLE_URL = /[\s\x00-\x1f\x7f\\]/;
 
-export function singleHttpUrl(text: string): string | undefined {
-  if (text.length === 0 || text.length > SHARE_URL_LIMIT) return undefined;
+export function singleHttpUrl(
+  text: string,
+  limit = SHARE_URL_LIMIT,
+): string | undefined {
+  if (text.length === 0 || text.length > limit) return undefined;
   if (NOT_A_SINGLE_URL.test(text)) return undefined;
   const parsed = URL.parse(text);
   if (
@@ -27,64 +29,31 @@ export function singleHttpUrl(text: string): string | undefined {
   }
   // Same rule as isSafeExternalUrl: a link with user:password@ is not offered as a link.
   if (parsed.username !== '' || parsed.password !== '') return undefined;
-  if (parsed.href.length > SHARE_URL_LIMIT) return undefined;
-  if (encodeURIComponent(parsed.href).length > SHARE_VALUE_LIMIT) {
-    return undefined;
-  }
-  return parsed.href;
+  return parsed.href.length > limit ? undefined : parsed.href;
 }
 
-// Lone surrogates make encodeURIComponent throw, so they are replaced first.
-function wellFormed(text: string): string {
-  return text.replace(
-    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
-    '\uFFFD',
+/**
+ * The share page with a link to save. Text never goes into an address, because servers write
+ * addresses into their logs. The empty `text` then keeps the page from bringing back the link of
+ * an earlier share.
+ */
+export function buildQuickCaptureUrl(appOrigin: string, text: string): string {
+  const url = new URL(SHARE_PATH, appOrigin);
+  const link = singleHttpUrl(text.trim().toWellFormed());
+  const value = link === undefined ? undefined : encodeURIComponent(link);
+  url.search =
+    value === undefined || value.length > SHARE_VALUE_LIMIT
+      ? '?text='
+      : `?url=${value}`;
+  return url.href;
+}
+
+/** What a link to the share page brings along. That page prefers the link as well. */
+export function sharedText(path: string): string {
+  const params = URL.parse(path, 'https://app.notesploy.com')?.searchParams;
+  return (
+    params?.get('url') || params?.get('text') || params?.get('title') || ''
   );
-}
-
-function capWellFormed(text: string): string {
-  let capped = '';
-  let encodedLength = 0;
-  for (const char of text) {
-    const size = encodeURIComponent(char).length;
-    if (encodedLength + size > SHARE_VALUE_LIMIT) break;
-    capped += char;
-    encodedLength += size;
-  }
-  return capped;
-}
-
-// Keeps the longest prefix whose encoded length fits SHARE_VALUE_LIMIT. The cut is made on a
-// code point boundary, so a surrogate pair or a multi-byte character is never split.
-export function capTextForShare(text: string): string {
-  // Every code point encodes to at least one character, so keeping one extra UTF-16 code unit
-  // preserves any surrogate pair that starts within the limit without scanning the full input.
-  const prefix =
-    text.length > SHARE_VALUE_LIMIT + 1
-      ? text.slice(0, SHARE_VALUE_LIMIT + 1)
-      : text;
-  return capWellFormed(wellFormed(prefix));
-}
-
-export function buildQuickCaptureUrl(
-  appOrigin: string,
-  clipboardText: string,
-): string {
-  const base = new URL(SHARE_PATH, appOrigin);
-  const trimmed = clipboardText.trim();
-  if (trimmed.length === 0) return base.href;
-  if (trimmed.length <= SHARE_URL_LIMIT) {
-    const text = wellFormed(trimmed);
-    const link = singleHttpUrl(text);
-    if (link) {
-      base.search = `?url=${encodeURIComponent(link)}`;
-      return base.href;
-    }
-    base.search = `?text=${encodeURIComponent(capWellFormed(text))}`;
-    return base.href;
-  }
-  base.search = `?text=${encodeURIComponent(capTextForShare(trimmed))}`;
-  return base.href;
 }
 
 export interface GlobalShortcutLike {
