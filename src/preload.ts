@@ -6,10 +6,12 @@ import type {
 } from './browser-sign-in';
 import {
   CAPTURE_CHANNEL,
-  CAPTURE_NOTICE_CHANNEL,
+  CAPTURE_FINISH_CHANNEL,
+  CAPTURE_SHOW_CHANNEL,
   CAPTURE_TYPED_CHANNEL,
   connectCaptureForm,
   type CaptureReply,
+  type CaptureShow,
 } from './capture-page';
 import type { OfflineStatus } from './offline/offline-mode';
 import type { OpenNote } from './offline/open-notes';
@@ -98,9 +100,10 @@ window.addEventListener('DOMContentLoaded', () => {
     save: (value): Promise<CaptureReply> =>
       ipcRenderer.invoke(CAPTURE_CHANNEL, value),
     typed: (hasOwnText) => ipcRenderer.send(CAPTURE_TYPED_CHANNEL, hasOwnText),
-    onNotice: (show) =>
-      ipcRenderer.on(CAPTURE_NOTICE_CHANNEL, (_event, message: string) =>
-        show(message),
+    finish: (action) => ipcRenderer.send(CAPTURE_FINISH_CHANNEL, action),
+    onShow: (listener) =>
+      ipcRenderer.on(CAPTURE_SHOW_CHANNEL, (_event, show: CaptureShow) =>
+        listener(show),
       ),
   });
   const root = document.documentElement;
