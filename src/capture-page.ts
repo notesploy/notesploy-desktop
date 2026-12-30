@@ -137,9 +137,16 @@ const STYLES = `
   button:disabled { opacity: 0.5; }
 `;
 
+/** `networkUp` false is certain, true only means that there is some network. */
+const whereItGoes = (networkUp: boolean) =>
+  networkUp
+    ? 'Can’t reach Notesploy right now. This is kept on this computer and saved when Notesploy answers again.'
+    : 'You’re offline. This is kept on this computer and saved when you’re back online.';
+
 export function renderCapturePage(
   content: CaptureContent,
   dark: boolean,
+  networkUp = false,
 ): string {
   return `<!DOCTYPE html>
 <html lang="en"${dark ? ' class="dark"' : ''}>
@@ -153,7 +160,7 @@ export function renderCapturePage(
 <body>
   <div class="drag" aria-hidden="true"></div>
   <h1>Save to Notesploy</h1>
-  <p>You’re offline. This is kept on this computer and saved when you’re back online.</p>
+  <p>${whereItGoes(networkUp)}</p>
   <form id="notesploy-capture">
     <label for="text">Link or text</label>
     <textarea id="text" autofocus>${escapeHtml(content.url ?? content.text ?? '')}</textarea>
@@ -167,9 +174,13 @@ export function renderCapturePage(
 </html>`;
 }
 
-export function capturePageUrl(content: CaptureContent, dark: boolean): string {
+export function capturePageUrl(
+  content: CaptureContent,
+  dark: boolean,
+  networkUp?: boolean,
+): string {
   // Half a character, as a cut can leave it, cannot be encoded.
-  const page = renderCapturePage(content, dark).toWellFormed();
+  const page = renderCapturePage(content, dark, networkUp).toWellFormed();
   return `data:text/html;charset=utf-8,${encodeURIComponent(page)}`;
 }
 

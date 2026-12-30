@@ -20,15 +20,25 @@ function setup({ random = 0.5 } = {}) {
   const onChange = vi.fn((online: boolean) => {
     changes.push(online);
   });
+  const onRetryPlanned = vi.fn();
   const connection = createConnection({
     probe,
     onChange,
+    onRetryPlanned,
     setTimeout: (callback, ms) => setTimeout(callback, ms),
     clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
     random: () => random,
     now: () => Date.now(),
   });
-  return { connection, network, changes, probes, probe, onChange };
+  return {
+    connection,
+    network,
+    changes,
+    probes,
+    probe,
+    onChange,
+    onRetryPlanned,
+  };
 }
 
 const pass = (seconds: number) => vi.advanceTimersByTimeAsync(seconds * SECOND);
@@ -86,6 +96,24 @@ describe('createConnection', () => {
     connection.lost();
     await pass(5);
     expect(probes).toEqual([0, expected]);
+  });
+
+  it('says when it will ask again', async () => {
+    const { connection, network, probe, onRetryPlanned } = setup();
+    expect(connection.nextTryAt()).toBeUndefined();
+    connection.lost();
+    // Asking right now.
+    expect(connection.nextTryAt()).toBeUndefined();
+    await pass(0);
+    expect(onRetryPlanned).toHaveBeenCalledTimes(1);
+    expect(connection.nextTryAt()).toBe(Date.now() + 3 * SECOND);
+    probe.mockImplementationOnce(() => new Promise(() => {}));
+    await pass(3);
+    expect(connection.nextTryAt()).toBeUndefined();
+    network.reachable = true;
+    await connection.hint();
+    expect(connection.isOnline()).toBe(true);
+    expect(connection.nextTryAt()).toBeUndefined();
   });
 
   it('counts a probe that fails like one without an answer', async () => {

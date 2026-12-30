@@ -91,6 +91,14 @@ describe('renderCapturePage', () => {
     );
   });
 
+  it('does not call the user offline when there is a network', () => {
+    expect(renderCapturePage({}, false)).toContain('<p>You’re offline.');
+    expect(renderCapturePage({}, false, false)).toContain('<p>You’re offline.');
+    const page = renderCapturePage({}, false, true);
+    expect(page).toContain('<p>Can’t reach Notesploy right now.');
+    expect(page).not.toContain('offline');
+  });
+
   it('allows no script of its own', () => {
     const page = renderCapturePage({}, true);
     expect(page).toContain("default-src 'none'");

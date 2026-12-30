@@ -18,6 +18,11 @@ import {
 } from './capture-page';
 import { LEAVE_AGAIN_CHANNEL, rememberLeaving } from './leave-again';
 import type { OfflineStatus } from './offline/offline-mode';
+import {
+  connectOfflinePage,
+  OFFLINE_RETRY_CHANNEL,
+  type RetryAnswer,
+} from './offline-page';
 import type { OpenNote } from './offline/open-notes';
 import {
   CONNECTION_LOST_CHANNEL,
@@ -27,8 +32,10 @@ import {
   NOTE_SAVED_CHANNEL,
   NOTIFICATION_CHANNEL,
   OFFLINE_STATUS_CHANNEL,
+  REFRESH_PAGE_CHANNEL,
   REVIEW_CHANGES_CHANNEL,
   SAVE_REFUSED_CHANNEL,
+  STORED_NOTE_CHANNEL,
   type SavedNote,
 } from './page-bridge';
 import { createSettingsBridge } from './settings-bridge';
@@ -88,6 +95,9 @@ contextBridge.executeInMainWorld({
     {
       requestFailed: (inDoubt: boolean): Promise<boolean> =>
         ipcRenderer.invoke(CONNECTION_LOST_CHANNEL, inDoubt),
+      storedNote: (address: string): Promise<string | undefined> =>
+        ipcRenderer.invoke(STORED_NOTE_CHANNEL, address),
+      refresh: (): void => ipcRenderer.send(REFRESH_PAGE_CHANNEL),
       saveRefused: (): Promise<boolean> =>
         ipcRenderer.invoke(SAVE_REFUSED_CHANNEL),
       keepOpenNotes: (
@@ -139,6 +149,10 @@ window.addEventListener('DOMContentLoaded', () => {
       ipcRenderer.on(CAPTURE_NOTICE_CHANNEL, (_event, message: string) =>
         show(message),
       ),
+  });
+  connectOfflinePage({
+    retry: (): Promise<RetryAnswer | undefined> =>
+      ipcRenderer.invoke(OFFLINE_RETRY_CHANNEL),
   });
   const root = document.documentElement;
   let last: string | undefined;

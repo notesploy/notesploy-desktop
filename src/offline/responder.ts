@@ -44,6 +44,8 @@ export interface ResponderDeps {
   network(request: Request): Promise<Response>;
   /** Whether a missing page is worth one try on the network. */
   mayStillBeOnline(): boolean;
+  /** The system's view of the network, for the words. False is reliable, true is not. */
+  isNetworkUp?(): boolean;
   /** Resolves once it is certain that Notesploy cannot be reached, and never otherwise. */
   unreachable(): Promise<void>;
   /** A page that opens inside the app once the Library has loaded. */
@@ -72,6 +74,18 @@ export const EDIT_KEPT_MESSAGE =
   'You’re offline. Your change is kept on this computer and will be sent when you’re back online.';
 export const CAPTURE_KEPT_MESSAGE =
   'You’re offline. This is kept on this computer and will be saved when you’re back online. You can close this.';
+/** The same, when the computer has a network and only Notesploy does not answer. */
+const WHILE_UNREACHABLE: Record<string, string> = {
+  [OFFLINE_MESSAGE]:
+    'Can’t reach Notesploy right now. Try this again in a few minutes.',
+  [EDIT_KEPT_MESSAGE]:
+    'Can’t reach Notesploy right now. Your change is kept on this computer and will be sent when Notesploy answers again.',
+  [CAPTURE_KEPT_MESSAGE]:
+    'Can’t reach Notesploy right now. This is kept on this computer and will be saved when Notesploy answers again. You can close this.',
+};
+/** Words for one of the messages above that do not blame the user's network without a reason. */
+export const messageFor = (message: string, networkUp?: boolean): string =>
+  networkUp === true ? (WHILE_UNREACHABLE[message] ?? message) : message;
 export const UNCERTAIN_MESSAGE =
   'The connection was lost. Check whether this was saved before you try again.';
 
@@ -133,14 +147,12 @@ function pageData(body: string, status = 200): Response {
   });
 }
 
-const failedForm = (message: string, extra: { [key: string]: Json } = {}) =>
+const formError = (message: string, extra: { [key: string]: Json } = {}) =>
   pageData(encodeActionData({ error: message, ...extra }), 503);
 
-function apiFailure(): Response {
+function apiError(message: string): Response {
   return answer(
-    JSON.stringify({
-      error: { code: 'OFFLINE', message: OFFLINE_MESSAGE, retryable: true },
-    }),
+    JSON.stringify({ error: { code: 'OFFLINE', message, retryable: true } }),
     'application/json',
     503,
   );
@@ -183,6 +195,12 @@ export function createThreadLookup({
 
 export function createResponder(deps: ResponderDeps) {
   const { copy, outbox } = deps;
+
+  const inWords = (message: string) =>
+    messageFor(message, deps.isNetworkUp?.());
+  const failedForm = (message: string, extra?: { [key: string]: Json }) =>
+    formError(inWords(message), extra);
+  const apiFailure = () => apiError(inWords(OFFLINE_MESSAGE));
 
   /** Checks again after reading: the account may have changed or signed out meanwhile. */
   async function read(key: string): Promise<StoredFile | null> {
@@ -518,7 +536,19 @@ export function createResponder(deps: ResponderDeps) {
     return failedForm(tried === null ? OFFLINE_MESSAGE : UNCERTAIN_MESSAGE);
   }
 
-  return async function respond(request: Request): Promise<Response> {
+  /**
+   * A note as it is kept here, with the user's own edits. For a page that has waited too long for
+   * the server's answer. Undefined for any other address, and when there is none.
+   */
+  async function storedNote(url: URL): Promise<string | undefined> {
+    const path = dataPagePath(url.pathname);
+    if (path === undefined || noteIdFrom(path) === undefined) return undefined;
+    // Its notes are not in there, only the Library around it.
+    if (url.searchParams.get('_routes') === LIBRARY_ROUTE) return undefined;
+    return (await loadPageData(url, path))?.text();
+  }
+
+  async function respond(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.origin !== deps.appOrigin) return deps.network(request);
     // Set by Electron, not by the page. Nobody but Notesploy's own pages may read the copy, or use
@@ -532,7 +562,9 @@ export function createResponder(deps: ResponderDeps) {
     return request.method === 'GET' || request.method === 'HEAD'
       ? get(request, url)
       : change(request, url);
-  };
+  }
+
+  return Object.assign(respond, { storedNote });
 }
 
 export type Responder = ReturnType<typeof createResponder>;

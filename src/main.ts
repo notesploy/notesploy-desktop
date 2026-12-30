@@ -67,6 +67,7 @@ import {
 import { fetchPublicSource, SOURCE_USER_AGENT } from './fetch-source';
 import { createFetchSourceHandler } from './fetch-source-ipc';
 import { createFindBar, type FindBar } from './find-bar';
+import { watchForFrozenPage, type FrozenPage } from './frozen-page';
 import { createLastPage, isWorkspacePath } from './last-page';
 import { LEAVE_AGAIN_CHANNEL } from './leave-again';
 import { createActiveNotifications } from './notifications';
@@ -92,6 +93,7 @@ import {
   openSealedFolder,
   type KeyVault,
 } from './offline/sealed-folder';
+import { createOpeningScreen, type OpeningScreen } from './opening-screen';
 import {
   CONNECTION_LOST_CHANNEL,
   KEEP_OPEN_NOTES_CHANNEL,
@@ -101,8 +103,10 @@ import {
   OFFLINE_STATUS_CHANNEL,
   parseNotification,
   parseSavedNote,
+  REFRESH_PAGE_CHANNEL,
   REVIEW_CHANGES_CHANNEL,
   SAVE_REFUSED_CHANNEL,
+  STORED_NOTE_CHANNEL,
 } from './page-bridge';
 import {
   IS_WEB_APP,
@@ -213,6 +217,9 @@ interface AppWindow {
   load(url: string): void;
   // The page to go back to when the one on screen is not Notesploy's.
   retryUrl(): string;
+  // Notesploy can be reached again.
+  connectionBack(): void;
+  readonly frozenPage: FrozenPage;
   // As its page last reported it.
   theme?: 'dark' | 'light';
 }
@@ -694,11 +701,9 @@ function runDesktopApp() {
       refreshPages: async () => {
         await Promise.all(appPages().map(refreshPage));
       },
+      // The offline page has a timer of its own, but there is no need to wait for it.
       onReachable: () => {
-        // The offline page has a timer of its own, but there is no need to wait for it.
-        for (const { contents, load, retryUrl } of appWindows) {
-          if (contents.getURL().startsWith('data:')) load(retryUrl());
-        }
+        for (const own of appWindows) own.connectionBack();
       },
       onNoteKept: () => refreshOthers.changed(),
       onFrameOutdated: async () => {
@@ -847,9 +852,17 @@ function runDesktopApp() {
       .catch(() => {});
   });
   ipcMain.on(NETWORK_CHANNEL, (event, up: unknown) => {
-    if (!isFromApp(event)) return;
-    if (up === true) offline?.checkConnection();
-    if (up === false) offline?.connectionLost();
+    if (isFromApp(event) && typeof up === 'boolean')
+      offline?.networkChanged(up);
+  });
+  ipcMain.handle(STORED_NOTE_CHANNEL, (event, address: unknown) =>
+    isFromApp(event) && typeof address === 'string'
+      ? offline?.storedNote(address)
+      : undefined,
+  );
+  ipcMain.on(REFRESH_PAGE_CHANNEL, (event) => {
+    if (!isFromApp(event) || !event.senderFrame) return;
+    void runInPage(event.senderFrame, refreshScript());
   });
   ipcMain.on(REVIEW_CHANGES_CHANNEL, (event) => {
     if (isFromApp(event)) void dialogs?.review();
@@ -994,6 +1007,34 @@ function runDesktopApp() {
     };
     const timer = setTimeout(show, SHOW_WINDOW_AFTER_MS);
     window.once('ready-to-show', show);
+  }
+
+  // What a window shows while its first page has not come yet.
+  function openingScreenFor(window: BrowserWindow): OpeningScreen {
+    return createOpeningScreen({
+      window,
+      WebContentsView,
+      isDark,
+      backgroundColor: () => PAGE_COLORS[isDark() ? 'dark' : 'light'],
+      zoomFactor: zoom.factor,
+    });
+  }
+
+  function frozenPageFor(window: BrowserWindow): FrozenPage {
+    return watchForFrozenPage({
+      window,
+      ask: async (box) => {
+        const { response } = await dialog.showMessageBox(window, {
+          type: 'warning',
+          title: 'Notesploy',
+          noLink: true,
+          ...box,
+        });
+        return response;
+      },
+      setTimeout: (callback, ms) => setTimeout(callback, ms),
+      clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
+    });
   }
 
   // A page may have text that is not saved yet. Electron would silently refuse to leave it. Here it
@@ -1172,6 +1213,10 @@ function runDesktopApp() {
           : new URL('/library', appUrl.origin).href;
       },
       isWebApp: () => runInPage(contents.mainFrame, IS_WEB_APP),
+      isNetworkUp: () => net.isOnline(),
+      reach: async () => offline?.reach() ?? 'yes',
+      libraryUrl: new URL('/library', appUrl.origin).href,
+      opening: openingScreenFor(window),
       isDark,
       now: () => Date.now(),
       setTimeout: (callback, ms) => setTimeout(callback, ms),
@@ -1187,6 +1232,8 @@ function runDesktopApp() {
       isMain,
       load: recovery.load,
       retryUrl,
+      connectionBack: recovery.connectionBack,
+      frozenPage: frozenPageFor(window),
       guard: askBeforeLeaving(window, recovery),
       findBar: createFindBar({
         window,
@@ -1363,7 +1410,10 @@ function runDesktopApp() {
   function focusMainWindow(): BrowserWindow | undefined {
     const window =
       mainWindowRef && !mainWindowRef.isDestroyed() ? mainWindowRef : undefined;
-    if (window) showWindow(window);
+    if (window) {
+      showWindow(window);
+      appWindowOf(window.webContents)?.frozenPage.windowOpened();
+    }
     return window;
   }
 
@@ -1385,6 +1435,7 @@ function runDesktopApp() {
   // Shows a window and opens a page in it, as a link inside the page would.
   function openIn(own: AppWindow, target: string): void {
     showWindow(own.window);
+    own.frozenPage.windowOpened();
     const page = pageOf(own);
     const { pathname, search, hash } = new URL(target);
     if (!page || !isWorkspacePath(pathname)) {
@@ -1434,7 +1485,7 @@ function runDesktopApp() {
       captureText === undefined
         ? captureContent(captureUrl)
         : clipboardContent(captureText);
-    captureForm = capturePageUrl(content, isDark());
+    captureForm = capturePageUrl(content, isDark(), net.isOnline());
     captureTyped = false;
     return captureForm;
   }
@@ -1481,6 +1532,9 @@ function runDesktopApp() {
       },
       isWebApp: () =>
         runInPage(captureWindow.webContents.mainFrame, IS_WEB_APP),
+      isNetworkUp: () => net.isOnline(),
+      reach: async () => offline?.reach() ?? 'yes',
+      opening: openingScreenFor(captureWindow),
       isDark,
       now: () => Date.now(),
       setTimeout: (callback, ms) => setTimeout(callback, ms),
