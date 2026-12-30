@@ -186,7 +186,7 @@ export function trayTooltip(status: TrayStatus): string {
   const { waiting, attention = 0 } = status;
   const parts: string[] = [];
   if (status.offline) {
-    parts.push(status.networkUp ? 'can’t be reached' : 'offline');
+    parts.push(status.networkUp ? 'can’t connect' : 'offline');
   }
   if (waiting > 0) parts.push(`${changes(waiting)} waiting`);
   if (attention > 0) parts.push(`${changes(attention)} to review`);

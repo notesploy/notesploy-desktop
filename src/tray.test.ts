@@ -281,7 +281,7 @@ describe('trayTooltip', () => {
 
   it('does not blame the network when it is up', () => {
     expect(trayTooltip({ offline: true, networkUp: true, waiting: 0 })).toBe(
-      'Notesploy (can’t be reached)',
+      'Notesploy (can’t connect)',
     );
     expect(trayTooltip({ offline: true, networkUp: false, waiting: 0 })).toBe(
       'Notesploy (offline)',
